@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import unittest
+
+from tests.support import open_connection, pump
+
+logging.getLogger("keel").setLevel(logging.CRITICAL)
+
+
+async def ok_app(scope, receive, send):
+    body = b"hello"
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"text/plain"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def echo_app(scope, receive, send):
+    chunks = []
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body", False):
+            break
+    body = b"".join(chunks)
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-length", str(len(body)).encode())],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class HTTP1Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self):
+        await asyncio.sleep(0)
+
+    async def test_simple_get(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        raw = transport.text
+        self.assertTrue(raw.startswith("HTTP/1.1 200 OK\r\n"))
+        self.assertIn("content-length: 5", raw)
+        self.assertIn("date: ", raw)
+        self.assertIn("server: keel/", raw)
+        self.assertTrue(raw.endswith("\r\n\r\nhello"))
+
+    async def test_keep_alive_serves_two_requests(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\n")
+        await pump(proto, b"GET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        raw = transport.text
+        self.assertEqual(raw.count("HTTP/1.1 200 OK"), 2)
+        self.assertFalse(transport.closed)
+
+    async def test_connection_close_is_honoured(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        self.assertIn("connection: close", transport.text.lower())
+        self.assertTrue(transport.closed)
+
+    async def test_post_body_is_delivered(self):
+        proto, transport = await open_connection(echo_app)
+        await pump(
+            proto,
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world",
+        )
+        self.assertIn("content-length: 11", transport.text)
+        self.assertTrue(transport.text.endswith("hello world"))
+
+    async def test_chunked_request_body(self):
+        proto, transport = await open_connection(echo_app)
+        await pump(
+            proto,
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        self.assertTrue(transport.text.endswith("hello world"))
+
+    async def test_head_has_headers_but_no_body(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+        raw = transport.text
+        self.assertIn("content-length: 5", raw)
+        self.assertTrue(raw.endswith("\r\n\r\n"))
+        self.assertNotIn("hello", raw)
+
+    async def test_chunked_response_when_no_content_length(self):
+        async def streaming_app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send(
+                {"type": "http.response.body", "body": b"part1", "more_body": True}
+            )
+            await send({"type": "http.response.body", "body": b"part2"})
+
+        proto, transport = await open_connection(streaming_app)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        raw = transport.text.lower()
+        self.assertIn("transfer-encoding: chunked", raw)
+        self.assertIn("5\r\npart1\r\n5\r\npart2\r\n0\r\n\r\n", transport.text)
+
+    async def test_app_exception_becomes_500(self):
+        async def boom(scope, receive, send):
+            raise RuntimeError("boom")
+
+        proto, transport = await open_connection(boom)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn("500 Internal Server Error", transport.text)
+
+    async def test_app_without_response_start_becomes_500(self):
+        async def silent(scope, receive, send):
+            return
+
+        proto, transport = await open_connection(silent)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn("500 Internal Server Error", transport.text)
+
+    async def test_smuggling_attempt_rejected(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(
+            proto,
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        self.assertIn("400 Bad Request", transport.text)
+        self.assertTrue(transport.closed)
+
+    async def test_malformed_request_line(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"GARBAGE\r\n\r\n")
+        self.assertTrue(transport.text.startswith("HTTP/1.1 400"))
+
+    async def test_request_timeout(self):
+        async def slow(scope, receive, send):
+            await asyncio.sleep(5)
+
+        proto, transport = await open_connection(slow, request_timeout=0.05)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", timeout=2.0)
+        self.assertIn("500 Internal Server Error", transport.text)
+
+    async def test_body_queue_and_disconnect(self):
+        seen = {}
+
+        async def reader(scope, receive, send):
+            message = await receive()
+            seen["first"] = message
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        proto, transport = await open_connection(reader)
+        await pump(proto, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual(seen["first"]["type"], "http.request")
+        self.assertFalse(seen["first"]["more_body"])
+
+    async def test_scope_contents(self):
+        captured = {}
+
+        async def capture(scope, receive, send):
+            captured.update(scope)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        proto, transport = await open_connection(capture, root_path="/root")
+        await pump(proto, b"GET /a%20b/c?x=1&y=2 HTTP/1.1\r\nHost: example\r\n\r\n")
+        self.assertEqual(captured["method"], "GET")
+        self.assertEqual(captured["path"], "/a b/c")
+        self.assertEqual(captured["raw_path"], b"/a%20b/c")
+        self.assertEqual(captured["query_string"], b"x=1&y=2")
+        self.assertEqual(captured["http_version"], "1.1")
+        self.assertEqual(captured["root_path"], "/root")
+        self.assertEqual(captured["client"], ("127.0.0.1", 54321))
+        self.assertIn((b"host", b"example"), captured["headers"])
+        self.assertEqual(captured["asgi"]["version"], "3.0")
+
+    async def test_pipelined_requests_are_serialized(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(
+            proto,
+            b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        self.assertEqual(transport.text.count("HTTP/1.1 200 OK"), 2)
+
+    async def test_unread_body_is_drained_before_reuse(self):
+        proto, transport = await open_connection(ok_app)
+        # The app never calls receive(), so the 5-byte body stays in the parser
+        # and must be discarded before the second request is honoured.
+        await pump(
+            proto,
+            b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"
+            b"GET /b HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        self.assertEqual(transport.text.count("HTTP/1.1 200 OK"), 2)
+        self.assertFalse(transport.closed)
+
+    async def test_started_response_is_not_restarted(self):
+        async def double_start(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            try:
+                await send({"type": "http.response.start", "status": 201, "headers": []})
+            except RuntimeError:
+                pass
+            await send({"type": "http.response.body", "body": b""})
+
+        proto, transport = await open_connection(double_start)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertEqual(transport.text.count("HTTP/1.1 200"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

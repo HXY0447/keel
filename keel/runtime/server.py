@@ -1,0 +1,532 @@
+"""Worker-side server: asyncio listener + connection bookkeeping.
+
+``Server`` owns the event loop side of a worker: the accept loop, the connection
+set, and the shutdown sequence. It deliberately does *not* create the listening
+socket when it runs under supervision - the master binds once and every worker
+inherits the descriptor, so ``listener=`` is how a supervised worker gets its
+socket. Standalone mode (``workers == 1``, no supervisor) still binds its own.
+
+Accepting is the one place where the worker is not purely event driven. On
+Windows a socket shared by several processes cannot be trusted to honour
+non-blocking mode: two processes are woken for the same connection, the loser's
+``accept()`` parks inside the kernel instead of returning ``WSAEWOULDBLOCK``, and
+because that call happens on the loop thread the whole worker freezes - no
+heartbeats, no DRAIN, so the master can only SIGTERM it. A dedicated acceptor
+thread makes the same blocking call harmless: the loop keeps running and the
+connection is adopted with ``loop.connect_accepted_socket()`` when it arrives.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import socket
+import sys
+import threading
+import time
+from typing import Any
+
+from keel.apps.factory import build_adapter
+from keel.obs.access import AccessLogger
+from keel.errors import BindError, ConfigError, ExitCode
+from keel.log import get_logger
+from keel.obs.registry import MetricsRegistry
+from keel.protocol.http1 import HTTP1Protocol
+
+log = get_logger("runtime.server")
+
+#: Windows needs the acceptor thread (see the module docstring); POSIX
+#: ``accept()`` on a shared non-blocking socket is reliable, and asyncio's own
+#: accept loop has no thread hop.
+_THREADED_ACCEPT = sys.platform == "win32"
+#: How long the acceptor waits before retrying after a persistent error.
+_ACCEPT_BACKOFF = 0.05
+
+
+class Server:
+    def __init__(
+        self,
+        config,
+        app: Any,
+        *,
+        listener: socket.socket | None = None,
+        worker_label: str | None = None,
+        access=None,
+    ) -> None:
+        self.config = config
+        self.app = app
+        self.listener = listener
+        self.metrics = MetricsRegistry()
+        #: Name of the single application, if there is only one. Empty when a
+        #: router is in charge (the matched mount's name is used per request).
+        self.app_name = ""
+        self.access = (
+            access
+            if access is not None
+            else (
+                AccessLogger(
+                    worker=worker_label,
+                    sample_rate=config.access_log_sample_rate,
+                    on_drop=self._note_access_drop,
+                )
+                if config.access_log
+                else None
+            )
+        )
+        # A listener only exists when the process is a supervised worker: that
+        # is the one case where dying is a recovery strategy (the master spawns
+        # a replacement), so it also gates WSGI thread recycling.
+        self.supervised = listener is not None
+        self._worker_label = worker_label
+        self.router = None
+        self.adapter = None
+        self.lifespan = None
+        if config.apps:
+            from keel.apps.router import AppSpec, build_router
+
+            specs = [
+                AppSpec.from_config(index, raw)
+                for index, raw in enumerate(config.apps)
+            ]
+            self.router = build_router(specs, self._adapter_for_spec)
+        else:
+            self.adapter, self.lifespan = build_adapter(
+                app,
+                config,
+                metrics=self.metrics,
+                recycle=self._recycle_worker if self.supervised else None,
+            )
+        self._connections: set[HTTP1Protocol] = set()
+        self._server: asyncio.AbstractServer | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._started = False
+        self._shutting_down = False
+        self._forced_close = 0
+        self._acceptor: threading.Thread | None = None
+        self._acceptor_stop = threading.Event()
+        self._adopting: set[asyncio.Task] = set()
+        self._internal_server = None
+
+    # ---- lifecycle -----------------------------------------------------
+    async def start(self) -> None:
+        if self._started:
+            raise RuntimeError("server already started")
+        if self.config.workers != 1 and self.listener is None:
+            raise ConfigError(
+                "a worker count above 1 requires the supervisor; "
+                "use keel.api.run() or pass a shared listener"
+            )
+        self._stop_event = asyncio.Event()
+        if self.router is not None:
+            await self.router.startup()
+        else:
+            await self.adapter.startup()
+            if self.lifespan is not None:
+                await self.lifespan.startup()
+        loop = asyncio.get_running_loop()
+        try:
+            self._server = await self._create_listener(loop)
+        except OSError as exc:
+            raise BindError(f"cannot bind {self.config.address}: {exc}") from exc
+        self._started = True
+        log.info(
+            "listening on %s (pid=%d, parser=%s)",
+            self.config.address,
+            _pid(),
+            self.config.parser,
+        )
+        await self._start_internal()
+
+    async def _start_internal(self) -> None:
+        """Serve ``/metrics`` & co. when this process is the only one.
+
+        Under supervision the master owns the endpoint because only it can see
+        every worker; standalone there is nothing to aggregate, so the same
+        paths are answered from this process instead of not existing at all.
+        """
+        cfg = self.config
+        if self.supervised or not cfg.metrics_enabled:
+            return
+        bind = (cfg.metrics_bind or "").strip()
+        if not bind or bind.lower() in ("off", "none"):
+            return
+        from keel.runtime.internal_ep import serve_internal_async
+
+        try:
+            self._internal_server = await serve_internal_async(
+                bind,
+                render=self.metrics.render_prometheus,
+                ready=lambda: (200, {"status": "ready", "mode": "in-process"}),
+                health=lambda: {
+                    "status": "ok",
+                    "pid": _pid(),
+                    "workers": 1,
+                    "connections": self.connections,
+                },
+                debug_state=(
+                    self._debug_state if cfg.enable_debug_endpoints else None
+                ),
+            )
+        except OSError as exc:
+            log.warning(
+                "cannot bind the internal endpoint on %s (%s); "
+                "metrics will not be scraped",
+                bind,
+                exc,
+            )
+            return
+        address = self._internal_server.sockets[0].getsockname()
+        log.info("internal endpoint listening on %s:%s", address[0], address[1])
+
+    def _debug_state(self) -> dict:
+        return {
+            "pid": _pid(),
+            "mode": "in-process",
+            "connections": self.connections,
+            "inflight": self.inflight,
+            "interface": getattr(self.adapter, "interface", "unknown"),
+            "workers": 1,
+        }
+
+    async def _create_listener(self, loop: asyncio.AbstractEventLoop):
+        cfg = self.config
+        if self.listener is not None:
+            if _THREADED_ACCEPT:
+                # Never hand a socket that several processes call accept() on
+                # to the event loop; see ``_start_acceptor_thread``.
+                self._loop = loop
+                self._start_acceptor_thread()
+                return None
+            # Shared with the master and sibling workers. ``create_server``
+            # takes ownership of the object but not of the bind.
+            return await loop.create_server(
+                self._factory, sock=self.listener, backlog=cfg.backlog
+            )
+        if cfg.fd is not None:
+            sock = socket.socket(fileno=cfg.fd)
+            return await loop.create_server(self._factory, sock=sock, backlog=cfg.backlog)
+        if cfg.uds:
+            return await loop.create_unix_server(
+                self._factory, path=cfg.uds, backlog=cfg.backlog
+            )
+        return await loop.create_server(
+            self._factory,
+            host=cfg.host,
+            port=cfg.port,
+            backlog=cfg.backlog,
+            reuse_address=True,
+        )
+
+    async def serve(self) -> None:
+        await self.start()
+        await self.wait_stopped()
+        await self.shutdown()
+
+    # ---- acceptor thread (shared listener on Windows) -------------------
+    def _start_acceptor_thread(self) -> None:
+        """Accept on a thread that is allowed to block.
+
+        The loop must never be the one waiting inside ``accept()``: a shared
+        listening socket on Windows can park that call indefinitely, and a
+        parked loop thread stops heartbeats, DRAIN handling and every in-flight
+        request with it. Blocking here costs one idle thread and nothing else,
+        and a connection that another worker won costs a wakeup and a retry.
+        """
+        listener = self.listener
+        assert listener is not None
+        loop = self._loop
+        assert loop is not None
+        stop = self._acceptor_stop
+
+        def accept_forever() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except BlockingIOError:
+                    # Nothing pending: wait a little instead of spinning. The
+                    # loop is untouched either way.
+                    stop.wait(0.01)
+                    continue
+                except OSError as exc:
+                    if stop.is_set():
+                        return
+                    log.warning("accept failed: %s", exc)
+                    stop.wait(_ACCEPT_BACKOFF)
+                    continue
+                # Even while stopping, a connection already accepted must be
+                # handed over: the client sent its request the moment the
+                # handshake completed, and closing here is a reset for a request
+                # that was never read. Adoption marks it for draining, so it is
+                # served once and then closed.
+                try:
+                    loop.call_soon_threadsafe(self._adopt, conn)
+                except RuntimeError:  # pragma: no cover - loop already closed
+                    _close_quietly(conn)
+                    return
+
+        self._acceptor = threading.Thread(
+            target=accept_forever, name="keel-accept", daemon=True
+        )
+        self._acceptor.start()
+        log.debug("accepting on a dedicated thread (shared listener)")
+
+    def _adopt(self, conn: socket.socket) -> None:
+        """Loop side: turn a raw accepted socket into a protocol + transport."""
+        if self._loop is None:
+            _close_quietly(conn)
+            return
+        task = self._loop.create_task(self._adopt_connection(conn))
+        self._adopting.add(task)
+        task.add_done_callback(self._adopting.discard)
+
+    async def _adopt_connection(self, conn: socket.socket) -> None:
+        assert self._loop is not None
+        try:
+            _transport, protocol = await self._loop.connect_accepted_socket(
+                self._factory, conn
+            )
+        except asyncio.CancelledError:  # pragma: no cover - shutdown
+            _close_quietly(conn)
+            raise
+        except OSError as exc:
+            # The client may have vanished between accept() and adoption; the
+            # connection was never registered, so nothing else can clean it up.
+            _close_quietly(conn)
+            log.debug("dropped a connection that could not be adopted: %s", exc)
+            return
+        if self._shutting_down:
+            # The acceptor thread can hand us a connection it accepted just
+            # before shutdown began. Closing it here would be a reset for a
+            # client that already sent a request, so it is served and then
+            # closed - the drain loop below is still waiting on it.
+            protocol.begin_drain(idle_grace=self.config.drain_idle_grace)
+
+    def _stop_acceptor(self) -> None:
+        if self._acceptor is None:
+            return
+        self._acceptor_stop.set()
+        # The thread may be parked in accept(). Closing the descriptor does not
+        # reliably wake it on Windows and it is a daemon, so it is left to die
+        # with the process instead of being joined. The reference is kept so a
+        # test (or a future shutdown that can afford to wait) can still join it.
+
+    def _note_access_drop(self, count: int) -> None:
+        """Visible cost of a full log queue, so it can be alerted on."""
+        self.metrics.counter(
+            "keel_access_log_dropped_total", "Access log lines dropped"
+        ).inc(count)
+
+    def _recycle_worker(self, abandoned: int, threads: int) -> None:
+        """Last resort for leaked WSGI threads: let the master replace us.
+
+        A Python thread cannot be cancelled, so a request that ran away (a
+        ``time.sleep(600)`` in application code, a blocking C call) keeps its
+        pool slot forever. Once half the pool is gone, throughput is already
+        degraded and the honest fix is a fresh process.
+        """
+        log.error(
+            "recycling this worker: %d/%d WSGI threads are unrecoverable",
+            abandoned,
+            threads,
+        )
+        for handler in list(log.handlers):
+            try:
+                handler.flush()
+            except Exception:  # pragma: no cover - diagnostics only
+                pass
+        os._exit(int(ExitCode.WSGI_STUCK))
+
+    async def wait_stopped(self) -> None:
+        assert self._stop_event is not None
+        await self._stop_event.wait()
+
+    async def shutdown(self, timeout: float | None = None) -> bool:
+        """Drain and close. Returns True if every connection finished in time.
+
+        ``timeout`` overrides ``graceful_timeout``; the supervisor passes the
+        remaining budget of its own deadline so that the worker always finishes
+        before the master escalates to SIGKILL.
+        """
+        if self._shutting_down:
+            return True
+        self._shutting_down = True
+        self._started = False
+        budget = self.config.graceful_timeout if timeout is None else timeout
+        deadline = time.monotonic() + max(0.0, budget)
+
+        if self._server is not None:
+            # Server.close() releases the listening sockets synchronously.
+            # Server.wait_closed() additionally waits for every accepted
+            # connection, which is exactly what the drain loop below does with
+            # a proper timeout - so calling it here would double the budget.
+            self._server.close()
+            await asyncio.sleep(0)
+        self._stop_acceptor()
+
+        for conn in list(self._connections):
+            conn.begin_drain(idle_grace=self.config.drain_idle_grace)
+
+        # The acceptor thread may be parked inside accept() and hand over one
+        # last connection after this loop starts. Draining until the table has
+        # been empty for a quiet window is what keeps that connection from being
+        # killed by the process exit - which the client sees as a reset.
+        quiet = min(0.05, self.config.drain_idle_grace) if self._acceptor else 0.0
+        idle_until = time.monotonic() + quiet
+        while time.monotonic() < deadline:
+            # A connection that is still being adopted is not in ``_connections``
+            # yet: the transport exists only once connect_accepted_socket()
+            # completes. Waiting for the adoption tasks too is what stops the
+            # process from exiting with one of them in flight.
+            if self._connections or self._adopting:
+                idle_until = time.monotonic() + quiet
+            elif time.monotonic() >= idle_until:
+                break
+            await asyncio.sleep(0.02)
+
+        clean = not self._connections
+        if self._connections:
+            self._forced_close = len(self._connections)
+            log.warning(
+                "forcing %d connection(s) closed after %.1fs",
+                self._forced_close,
+                budget,
+            )
+            for conn in list(self._connections):
+                conn.abort()
+
+        if self.access is not None:
+            # After the drain: a request that finished during shutdown still
+            # gets its line, and the flusher thread is stopped before exit.
+            self.access.close()
+        if self._internal_server is not None:
+            # Stop serving metrics only once the connections have drained, so a
+            # scrape that started during shutdown still gets an answer.
+            self._internal_server.close()
+            self._internal_server = None
+        if self.router is not None:
+            try:
+                await self.router.shutdown()
+            except Exception:  # pragma: no cover - teardown best effort
+                log.exception("router shutdown failed")
+        else:
+            if self.lifespan is not None:
+                try:
+                    await self.lifespan.shutdown()
+                except Exception:  # pragma: no cover - teardown best effort
+                    log.exception("lifespan shutdown failed")
+            try:
+                await self.adapter.shutdown()
+            except Exception:  # pragma: no cover - teardown best effort
+                log.exception("adapter shutdown failed")
+        log.info("server stopped")
+        return clean
+
+    def request_stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    def apply_config(self, fresh) -> None:
+        """Adopt worker-side (HOT-W) settings in place.
+
+        Only values that the request path reads per request belong here, plus the
+        log level and the access-log switches. Structural settings (thread pool
+        size, parser) never arrive this way - they need a new worker, which is
+        what the rolling replacement is for.
+        """
+        old = self.config
+        self.config = fresh
+        if old.log_level != fresh.log_level:
+            from keel.log import setup_logging
+
+            setup_logging(fresh.log_level)
+            log.info("log level is now %s", fresh.log_level)
+        if self.access is not None and not fresh.access_log:
+            self.access.close()
+            self.access = None
+            log.info("access log disabled")
+        elif self.access is None and fresh.access_log:
+            self.access = AccessLogger(
+                worker=self._worker_label,
+                sample_rate=fresh.access_log_sample_rate,
+                on_drop=self._note_access_drop,
+            )
+            log.info("access log enabled")
+        elif self.access is not None:
+            self.access.set_sample_rate(fresh.access_log_sample_rate)
+        log.info("configuration applied in place (worker %d)", os.getpid())
+
+    @property
+    def draining(self) -> bool:
+        return self._shutting_down
+
+    # ---- helpers -------------------------------------------------------
+    def _factory(self) -> HTTP1Protocol:
+        return HTTP1Protocol(self)
+
+    def _adapter_for_spec(self, app: Any, spec):
+        """Build the adapter (and lifespan) for one routed application."""
+        config = self.config.merge(
+            interface=spec.interface,
+            root_path=spec.mount,
+            # A routed app sees the prefix stripped, so the adapter must not
+            # apply it a second time.
+            lifespan=self.config.lifespan,
+        )
+        return build_adapter(
+            app,
+            config,
+            metrics=self.metrics,
+            recycle=self._recycle_worker if self.supervised else None,
+        )
+
+    def scope_state(self, mount=None) -> dict:
+        """Lifespan state for the application that will handle this request."""
+        lifespan = mount.lifespan if mount is not None else self.lifespan
+        if lifespan is None:
+            return {}
+        return dict(lifespan.state)
+
+    def new_scope_state(self) -> dict:
+        return self.scope_state(None)
+
+    def _register(self, conn: HTTP1Protocol) -> None:
+        self._connections.add(conn)
+
+    def _unregister(self, conn: HTTP1Protocol) -> None:
+        self._connections.discard(conn)
+
+    # ---- introspection -------------------------------------------------
+    @property
+    def connections(self) -> int:
+        return len(self._connections)
+
+    @property
+    def inflight(self) -> int:
+        return sum(conn.inflight for conn in self._connections)
+
+    @property
+    def forced_close(self) -> int:
+        return self._forced_close
+
+    def metrics_snapshot(self) -> dict:
+        return self.metrics.snapshot()
+
+    def render_metrics(self) -> str:
+        return self.metrics.render_prometheus()
+
+
+def _pid() -> int:
+    import os
+
+    return os.getpid()
+
+
+def _close_quietly(sock: socket.socket) -> None:
+    try:
+        sock.close()
+    except OSError:  # pragma: no cover - already gone
+        pass
+
+
+__all__ = ["Server"]
