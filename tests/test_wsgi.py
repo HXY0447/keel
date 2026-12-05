@@ -217,6 +217,46 @@ class RequestBodyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.shutdown(timeout=5)
 
+    async def test_chunked_body_advertises_wsgi_input_terminated(self):
+        """A length-less body must say "read to EOF" (the Gunicorn extension).
+
+        Werkzeug and Django both honour ``wsgi.input_terminated``; without it a
+        chunked request body reads as empty even though the bytes arrived.
+        """
+        seen = {}
+
+        def app(environ, start_response):
+            seen["terminated"] = environ.get("wsgi.input_terminated")
+            seen["length"] = environ.get("CONTENT_LENGTH")
+            body = environ["wsgi.input"].read() if seen["terminated"] else b""
+            start_response("200 OK", [("content-length", str(len(body)))])
+            return [body]
+
+        server, port = await start_wsgi(app)
+        try:
+            raw = (
+                b"POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"5\r\nalpha\r\n0\r\n\r\n"
+            )
+            _, _, body = await call(port, raw)
+            self.assertTrue(seen["terminated"], "chunked request must set wsgi.input_terminated")
+            self.assertIsNone(seen["length"])
+            self.assertEqual(body, b"alpha")
+        finally:
+            await server.shutdown(timeout=5)
+
+        # ... and it must not appear when the length is known.
+        server, port = await start_wsgi(app)
+        try:
+            raw = (
+                b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nalpha"
+            )
+            await call(port, raw)
+            self.assertIsNone(seen["terminated"])
+            self.assertEqual(seen["length"], "5")
+        finally:
+            await server.shutdown(timeout=5)
+
     async def test_unread_body_is_drained_so_keep_alive_survives(self):
         def app(environ, start_response):
             start_response("200 OK", [("content-length", "2")])

@@ -168,10 +168,15 @@ def run(
     workers: int | None = None,
     threads: int = 8,
     config: str | Path | None = None,
+    supervise: bool | None = None,
     **overrides: Any,
-) -> None:
-    """在当前进程启动完整服务（Master + Workers），阻塞直到退出。
+) -> int:
+    """启动服务并阻塞到退出。
 
+    supervise=None（默认）：workers > 1 时走 Master+Worker，否则在本进程内
+    起 Server（库调用/notebook 友好，但不处理 SIGHUP、不监听配置文件）。
+    supervise=True：始终走 Master+Worker（CLI 就是这么传的，所以 --workers 1
+    也有 master）；supervise=False 配合 workers > 1 会直接报错。
     app 为 str 时形如 "module:attr" 或 "module:factory()"。
     overrides 中的键必须是 Config 的合法字段，优先级最高。
     退出码见 errors.ExitCode。

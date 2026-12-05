@@ -22,8 +22,12 @@ pip install -e ".[fast]"    # + httptools (C parser, used by default via --parse
 # one process, no supervisor
 python -m keel run examples.hello_asgi:app --port 8000
 
-# supervised: N workers sharing one listening socket
+# N workers sharing one listening socket (the CLI is always supervised,
+# so even --workers 1 - or no flag - keeps SIGHUP reload and file watching)
 python -m keel run examples.hello_asgi:app --port 8000 --workers 4
+
+# no master at all: the process itself is the server (debugger-friendly)
+python -m keel run examples.hello_asgi:app --port 8000 --single-process
 
 # WSGI: detected from the callable's signature
 python -m keel run examples.hello_wsgi:app --port 8000 --threads 8
@@ -125,7 +129,7 @@ Precedence is `defaults < file < KEEL_* environment < CLI flags`.
 | Server-generated errors: 400 / 408 / 413 / 414 / 431 / 503 | done |
 | Request smuggling rejection (`Content-Length` + `Transfer-Encoding`) | done |
 | Graceful shutdown (stop accepting → drain → close) | done |
-| Master + N workers on one shared listening socket | done |
+| Master + N workers on one shared listening socket, **including N=1** | done |
 | Heartbeat supervision (loop lag, in-flight, rss) and health escalation | done |
 | Crash replacement with exponential backoff + jitter, flap detection | done |
 | Boot-failure abort (`exit 3/4` instead of a restart loop) | done |
@@ -153,8 +157,15 @@ master  spawned worker 3 (pid=49112)
 
 ### Deliberate limitations
 
-- Supervised mode is selected by `--workers > 1`; `--workers 1` runs in-process
-  with no supervisor, which makes `keel.run()` usable inside tests and notebooks.
+- `keel run` **always** uses the master/worker model, including `--workers 1`:
+  one worker still gets `SIGHUP` reload, config watching and crash replacement.
+  The master costs one process and a small IPC channel.
+- `--single-process` keeps the old shape (the CLI process *is* the server). Use it
+  under a debugger; nothing else lives in that mode - no signal handling beyond
+  stop, no config watcher.
+- The library default is unchanged: `keel.run(...)` supervises only when
+  `workers > 1` (or `supervise=True`), so it stays usable inside tests and
+  notebooks where forking the host is a bad idea.
 - Reload is triggered by `SIGHUP` (POSIX) or by watching the config file; file
   watching polls mtimes instead of using inotify, and `reload_dirs` (source
   watching) is opt-in because it costs a `stat` per file per interval.
@@ -224,7 +235,7 @@ Layering is enforced by review, not by tooling (yet): `protocol` must not import
 python -m unittest discover -s tests -t .
 ```
 
-279 tests, no *required* third-party test dependency (37 s, two POSIX-only tests
+289 tests, no *required* third-party test dependency (41 s, two POSIX-only tests
 skip on Windows; the Flask and httptools tests skip when those packages are
 absent). Run the whole suite on a specific parser backend with
 `KEEL_TEST_PARSER=h11` — the CI story is "both backends, same suite". Coverage includes:

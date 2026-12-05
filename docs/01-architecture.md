@@ -864,7 +864,7 @@ loop:
 
 **并发度**：阶段 B 同时最多有 `max(1, target // 4)` 个 worker 处于 DRAINING。太激进会导致瞬时容量不足，太保守会让 reload 拖到几分钟。
 
-**`min_healthy` 默认值**：`max(1, target // 2)`。单 worker 场景下 `min_healthy = 1`，此时无法做到零中断（必然有一段时间没有健康副本），必须明确告知用户：**单 worker 不支持无损 reload**。
+**`min_healthy` 默认值**：`max(1, target // 2)`。单 worker 场景下 `min_healthy = 1`，但 `surge = 1` 让替换仍然是先起新 worker 再淘汰旧的，因此**实测单 worker 的 reload 也是无损的**（`workers=1`、改 `threads`，3 线程持续压测 2995 个请求 0 失败，旧 worker 在新 worker READY 之后才收到 DRAIN）。真正的约束是"新 worker 必须能启动"——启动失败时没有第二份代码在跑，中止后仍由旧 worker 继续服务。
 
 **可观测**：`keel_config_reload_duration_seconds{phase}`、`keel_config_version`（gauge）、`keel_workers_replaced_total`。
 
@@ -1267,7 +1267,7 @@ def export_counter(name, labels):
 
 **Windows 的特殊处理**：
 
-- 无 `fork` → 启动开销大（重新 import），因此默认 `workers=1` 并提示用户用 `--workers` 显式指定。
+- 无 `fork` → 启动开销大（重新 import），因此 CLI 默认只起 1 个 worker；但**仍然经过 master**（进程数 2），以便保留信号处理、配置监听与崩溃替换。不想要 master 时用 `--single-process`。
 - 无 `SIGTERM` → 用 `CTRL_BREAK_EVENT` + 一个"控制管道发 drain 消息"的双保险。
 - 无 `SO_REUSEPORT` → 只能 shared 模式。
 - `os.kill(pid, 0)` 在 Windows 上语义不同，进程存活检测改用 `OpenProcess` + `GetExitCodeProcess`。
@@ -1361,5 +1361,5 @@ def export_counter(name, labels):
 | Q3 | WSGI 默认线程数？                            | 8（与 gunicorn gthread 一致） | 按 CPU 核数 ×2                                 |
 | Q4 | 指标默认端口是否与业务端口合并？                       | 分离（9100）                 | 合并，用路径前缀保护                                  |
 | Q5 | 是否支持 `--preload`？                      | 支持，但默认关闭（fork 安全优先）      | 默认开启（省内存）                                   |
-| Q6 | 单 worker 是否禁用无损 reload？                | 是，明确报错并提示                | 尽力而为                                        |
+| Q6 | 单 worker 是否禁用无损 reload？                | 是，明确报错并提示                | **实现为无损**：surge=1 先起新再淘汰旧（实测 0 失败）           |
 | Q7 | 项目名                                    | Keel                     | Janus / Vigil / Argus / Loom（发布前需查 PyPI 冲突） |

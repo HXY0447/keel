@@ -40,7 +40,22 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--port", type=int, default=None)
     run_p.add_argument("--uds", default=None, help="bind a unix domain socket")
     run_p.add_argument("--fd", type=int, default=None, help="inherit a listening socket")
-    run_p.add_argument("--workers", type=int, default=None)
+    run_p.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="worker processes to spawn (1 still runs under the master)",
+    )
+    run_p.add_argument(
+        "--single-process",
+        dest="supervise",
+        action="store_false",
+        default=True,
+        help=(
+            "run the server in this process without the master/worker model "
+            "(no SIGHUP reload and no file watching; useful under a debugger)"
+        ),
+    )
     run_p.add_argument("--threads", type=int, default=None, help="WSGI thread pool size (M2)")
     run_p.add_argument(
         "--preload",
@@ -134,6 +149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     options.pop("command", None)
 
     try:
+        # ``supervise`` is consumed by run() itself; everything else is a config
+        # override. The CLI defaults it to True so that even --workers 1 keeps
+        # the signal handling and config watching the master provides.
         return run(app, **{k: v for k, v in options.items() if v is not None})
     except KeelError as exc:
         print(f"keel: error: {exc}", file=sys.stderr)

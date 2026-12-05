@@ -29,10 +29,14 @@ class LifespanManager:
     async def startup(self) -> None:
         self._recv = asyncio.Queue()
         self._send = asyncio.Queue()
+        # The namespace must be *this* dict: ASGI says the server passes the
+        # same one to the lifespan scope and to request scopes, and frameworks
+        # (Starlette/FastAPI) populate it in place - ``scope["state"].update(...)``.
+        # A throwaway dict here silently loses everything startup stored.
         scope = {
             "type": "lifespan",
             "asgi": {"version": "3.0", "spec_version": "2.0"},
-            "state": {},
+            "state": self.state,
         }
         loop = asyncio.get_running_loop()
         self._task = loop.create_task(self.app(scope, self._recv.get, self._send.put))
@@ -43,6 +47,8 @@ class LifespanManager:
         if message["type"] == "lifespan.startup.failed":
             raise AppStartupError(message.get("message") or "application startup failed")
         self.supported = True
+        # Tolerate the (non-standard) habit of returning state on the message
+        # instead of mutating the scope dict.
         state = message.get("state")
         if isinstance(state, dict):
             self.state.update(state)

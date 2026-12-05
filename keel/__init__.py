@@ -1,7 +1,7 @@
 """Keel — a pure-Python HTTP server for WSGI and ASGI.
 
-M1 scope: HTTP/1.1 (h11), ASGI, ``run()`` API, and master/worker supervision
-when ``workers > 1``.
+HTTP/1.1 (h11 or httptools), ASGI, WSGI, ``run()`` API, master/worker
+supervision (always, for the CLI), native metrics and hot config reload.
 """
 
 from __future__ import annotations

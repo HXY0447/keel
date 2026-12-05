@@ -498,24 +498,123 @@ class WindowsShutdownTests(unittest.TestCase):
         self.assertNotIn("forcing", text)
         self.assertNotIn("still draining", text)
 
-    def test_single_process_handles_ctrl_break(self):
-        """``--workers 1`` has no supervisor, so the process owns the signal.
+    def test_single_worker_ctrl_break_drains(self):
+        """``--workers 1`` is supervised too, so one worker drains normally.
 
-        Unhandled, CTRL_BREAK is an immediate ``ExitProcess`` (exit code
-        ``0xC000013A``): no drain, no shutdown hooks.
+        Before that, this process had no supervisor: CTRL_BREAK was an immediate
+        ``ExitProcess`` (``0xC000013A``) with no drain and no shutdown hooks.
         """
         server = SupervisedServer(
             workers=1, new_process_group=True, graceful_timeout=5
         )
         self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
         self.assertTrue(server.wait_http(), server.log())
 
         server.proc.send_signal(signal.CTRL_BREAK_EVENT)
-        code = server.proc.wait(timeout=30)
+        code = server.proc.wait(timeout=40)
         text = server.log()
 
         self.assertEqual(code, 0, text)
-        self.assertIn("server stopped", text)
+        self.assertEqual(text.count("drain requested"), 1, text)
+        self.assertIn("master stopped", text)
+        self.assertNotIn("forcing", text)
+
+
+
+
+
+class SingleWorkerSupervisionTests(unittest.TestCase):
+    """`--workers 1` must still run under the master.
+
+    Without it there is no signal handling and no config watcher at all: a
+    SIGHUP used to terminate the process, and editing the config did nothing.
+    """
+
+    def start_without_workers(self) -> SupervisedServer:
+        server = SupervisedServer(workers=1)
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+        self.assertTrue(server.wait_http(), server.log())
+        return server
+
+    def test_one_worker_runs_under_a_master(self):
+        server = self.start_without_workers()
+        log = server.log()
+        self.assertIn("master started", log)
+        self.assertIn("workers=1", log)
+        self.assertEqual(len(server.alive_worker_pids()), 1, log)
+
+    def test_the_master_replaces_the_only_worker(self):
+        server = self.start_without_workers()
+        before = server.alive_worker_pids()
+        self.assertEqual(len(before), 1)
+
+        server.kill_worker(before[0])
+        replaced = wait_until(
+            lambda: len(server.alive_worker_pids()) == 1
+            and server.alive_worker_pids() != before,
+            timeout=40.0,
+        )
+        self.assertTrue(replaced, server.log())
+        self.assertTrue(server.wait_http(timeout=20.0), server.log())
+        self.assertIn("respawning", server.log())
+
+    def test_config_watching_works_with_one_worker(self):
+        """The watcher lives in the master, which `--workers 1` used to skip."""
+        path = Path(tempfile.mkstemp(prefix="keel-one-", suffix=".toml")[1])
+
+        def drop() -> None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        self.addCleanup(drop)
+        # ``log_level`` would be masked by the CLI's --log-level override, so the
+        # change has to be a knob the flags do not set.
+        path.write_text(
+            "workers = 1\nrequest_timeout = 10.0\nreload_interval = 0.2\n"
+            "reload_debounce = 0.05\n"
+            f"[[apps]]\nname = \"web\"\nmodule = \"{APP}\"\n",
+            encoding="utf-8",
+        )
+        server = SupervisedServer(config=path, workers=1)
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+        self.assertTrue(server.wait_http(), server.log())
+
+        path.write_text(
+            "workers = 1\nrequest_timeout = 7.0\nreload_interval = 0.2\n"
+            "reload_debounce = 0.05\n"
+            f"[[apps]]\nname = \"web\"\nmodule = \"{APP}\"\n",
+            encoding="utf-8",
+        )
+        reloaded = wait_until(
+            lambda: "configuration applied" in server.log(), timeout=60.0
+        )
+        self.assertTrue(reloaded, server.log())
+        self.assertTrue(server.get().startswith(b"HTTP/1.1 200"))
+
+
+@unittest.skipUnless(hasattr(signal, "SIGHUP"), "SIGHUP does not exist on Windows")
+class SighupTests(unittest.TestCase):
+    def test_sighup_reloads_instead_of_killing_the_server(self):
+        """The reported bug: SIGHUP used to terminate a single-worker server."""
+        server = SupervisedServer(workers=1)
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+        self.assertTrue(server.wait_http(), server.log())
+
+        os.kill(server.proc.pid, signal.SIGHUP)
+        self.assertTrue(
+            wait_until(lambda: "reload" in server.log(), timeout=30.0), server.log()
+        )
+        deadline = time.time() + 20
+        while time.time() < deadline and server.proc.poll() is not None:
+            break
+        self.assertIsNone(server.proc.poll(), "the server exited on SIGHUP")
+        self.assertTrue(server.get().startswith(b"HTTP/1.1 200"))
 
 
 if __name__ == "__main__":  # pragma: no cover

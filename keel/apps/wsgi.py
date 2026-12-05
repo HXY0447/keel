@@ -44,6 +44,7 @@ log = get_logger("apps.wsgi")
 _CONTENT_TYPE = b"content-type"
 _CONTENT_LENGTH = b"content-length"
 _TRANSFER_ENCODING = b"transfer-encoding"
+_TRANSFER_ENCODING = b"transfer-encoding"
 #: How long the server will spend throwing away an unread body before it gives
 #: up and closes the connection instead.
 _DRAIN_DEADLINE = 1.0
@@ -374,8 +375,12 @@ class WSGIAdapter:
         }
 
         seen: set[str] = set()
+        chunked = False
         for name, value in cycle.headers:
             lowered = name.lower()
+            if lowered == _TRANSFER_ENCODING:
+                chunked = True
+                continue
             if lowered == _CONTENT_TYPE:
                 environ["CONTENT_TYPE"] = value.decode("latin-1")
                 continue
@@ -391,6 +396,13 @@ class WSGIAdapter:
                 continue
             seen.add(key)
             environ[key] = text
+
+        if chunked and "CONTENT_LENGTH" not in environ:
+            # A chunked body has no length to put in CONTENT_LENGTH, so the
+            # framework cannot know where it ends. ``wsgi.input_terminated`` is
+            # the Gunicorn/Waitress extension that says "read to EOF"; Django
+            # and Werkzeug both honour it, and without it the body reads empty.
+            environ["wsgi.input_terminated"] = True
 
         server = scope.get("server")
         client = scope.get("client")

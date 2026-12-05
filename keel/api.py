@@ -1,8 +1,19 @@
 """Public entry point.
 
-``run()`` owns the event loop and the signal handlers; everything below it is
-loop-agnostic so that tests (and later, supervised workers) can drive the
-server directly with ``Server.start()``.
+Two ways to run the same server:
+
+* **supervised** - a master process owns signals, the config watcher and the
+  worker table, and one or more workers serve traffic. This is what ``keel run``
+  always does, including ``--workers 1``: a lone worker still benefits from
+  crash replacement, ``SIGHUP`` reload and file watching.
+* **in-process** - the calling process *is* the server (``asyncio.run(_serve)``).
+  Used by the library default (``workers > 1`` is the only thing that forces
+  supervision) and by ``--single-process``, which is what you want under a
+  debugger or in a notebook where forking a threaded host is a bad idea.
+
+``run()`` owns the event loop and the signal handlers in the in-process mode;
+everything below it is loop-agnostic so tests and workers can drive the server
+directly with ``Server.start()``.
 """
 
 from __future__ import annotations
@@ -32,9 +43,16 @@ def run(
     workers: int | None = None,
     threads: int | None = None,
     config: str | None = None,
+    supervise: bool | None = None,
     **overrides: Any,
 ) -> int:
-    """Start the server in the current process and block until shutdown."""
+    """Start the server and block until shutdown.
+
+    ``supervise=None`` (the default) keeps the library behaviour: supervision is
+    used only when more than one worker is requested, so ``keel.run("app:app")``
+    stays inside the calling process. The CLI passes ``supervise=True``
+    explicitly, which is why it is supervised even for a single worker.
+    """
     cfg = build(
         config,
         interface=interface,
@@ -51,9 +69,35 @@ def run(
             "an application reference is required "
             "(or [[apps]] entries in the config file)"
         )
-    if cfg.workers > 1:
+    supervise = use_supervisor(cfg, supervise)
+    if supervise:
         return _run_supervised(cfg, app)
+    if cfg.workers > 1:
+        # Without a master there is nobody to spawn or supervise the extras.
+        raise ConfigError(
+            "more than one worker requires the supervisor; "
+            "drop --single-process or use --workers 1"
+        )
+    # Configure logging before the line below: _serve would do it, but then the
+    # one message that explains what this mode gives up would be swallowed.
+    setup_logging(cfg.log_level)
+    log.info(
+        "running in-process (no supervisor: no SIGHUP reload, no file watching)"
+    )
     return asyncio.run(_serve(cfg, app))
+
+
+def use_supervisor(cfg: Config, supervise: bool | None) -> bool:
+    """Decide between the master/worker model and running in this process.
+
+    ``None`` means "the library default": only a worker count above one forces
+    supervision, so ``keel.run("app:app")`` behaves exactly as it always has.
+    The CLI passes ``True`` outright - a lone worker still wants SIGHUP reload,
+    file watching and crash replacement, and those live in the master.
+    """
+    if supervise is None:
+        return cfg.workers > 1
+    return supervise
 
 
 def _run_supervised(cfg: Config, app: Any) -> int:

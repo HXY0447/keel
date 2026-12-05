@@ -43,6 +43,27 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.state, {"db": "pool"})
         await manager.shutdown()
 
+    async def test_state_namespace_is_the_scope_dict(self):
+        """Frameworks populate ``scope["state"]`` in place (Starlette does).
+
+        Copying the dict here would silently drop everything an application
+        stored during startup - FastAPI's ``request.state`` would be empty.
+        """
+
+        async def app(scope, receive, send):
+            await receive()
+            scope["state"].update({"db": "pool", "started": True})
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            await send({"type": "lifespan.shutdown.complete"})
+
+        manager = LifespanManager(app, timeout=1.0)
+        await manager.startup()
+        try:
+            self.assertEqual(manager.state, {"db": "pool", "started": True})
+        finally:
+            await manager.shutdown()
+
     async def test_startup_failure_raises(self):
         async def app(scope, receive, send):
             await receive()

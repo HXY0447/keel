@@ -4,7 +4,7 @@
 
 用法建议：挑一个事件，从标号 ① 开始顺着读；每一节末尾的「分支」和「坑」是读代码时最容易卡住的地方。所有函数引用都写成 `文件::函数`，可以直接搜。
 
-> 约定：`master` = 监督进程；`worker` = 工作进程；`单进程` = `--workers 1`，没有 supervisor。
+> 约定：`master` = 监督进程；`worker` = 工作进程；`单进程` = 没有 supervisor 的模式（`--single-process`，或库调用 `keel.run()` 且 `workers` 为 1）。**`keel run` 永远走 master/worker，包括 `--workers 1`。**
 
 ---
 
@@ -13,10 +13,11 @@
 ### 0.1 三种运行形态
 
 ```
-python -m keel run app:app --workers 1        →  api.run → asyncio.run(_serve)  → Server
-python -m keel run app:app --workers 4        →  api.run → _run_supervised      → Arbiter
-                                                                └─ fork/spawn ──→ worker_main → Server
-python -m keel run --config keel.toml         →  与上相同，只是 app 来自 [[apps]]（Server 里换成 Router）
+python -m keel run app:app                    →  监督：api.run → _run_supervised → Arbiter
+python -m keel run app:app --workers 4        →              └─ fork/spawn ×4 ──→ worker_main → Server
+python -m keel run app:app --single-process   →  单进程：api.run → asyncio.run(_serve) → Server
+keel.run("app:app")（库调用，workers=1）        →  同上（库默认不监督，除非 supervise=True 或 workers>1）
+python -m keel run --config keel.toml         →  与监督一致，只是 app 来自 [[apps]]（Server 里换成 Router）
 ```
 
 - **`Server`** 是"一个进程里跑 HTTP 的那一半"（asyncio），单进程和 worker 都用它。
@@ -54,9 +55,10 @@ python -m keel run --config keel.toml         →  与上相同，只是 app 来
 
 ---
 
-## 1. 事件：程序启动（单进程）
+## 1. 事件：程序启动（单进程模式）
 
-**触发**：`python -m keel run examples.hello_asgi:app --port 8000`
+**触发**：`python -m keel run ... --single-process`，或库调用 `keel.run(...)`（默认 `workers=1`）。
+CLI 不带 `--single-process` 时走 §2 的监督路径——即使只有 1 个 worker。
 
 ```
 ① keel/__main__.py                     main()
@@ -98,7 +100,7 @@ python -m keel run --config keel.toml         →  与上相同，只是 app 来
 **`build_adapter` 如何决定 ASGI/WSGI**（`apps/factory.py::build_adapter`）：
 `apps/detect.py::resolve_interface` → 协程函数或 3 个必填位置参数 → `asgi`；2 个 → `wsgi`；其余报错要求显式 `--interface`。ASGI 额外可能建 `LifespanManager`。
 
-**关键数据结构**：`Config`（frozen dataclass，`--workers 1` 时 `Server` 自己 bind；`config.digest` 用来判断"配置真的变了"）。
+**关键数据结构**：`Config`（frozen dataclass；单进程模式下 `Server` 自己 bind，监督模式下 bind 由 master 完成并继承 fd；`config.digest` 用来判断"配置真的变了"）。
 
 **分支/坑**：
 - `Server.start()` 里 `config.workers != 1 and listener is None` 会直接抛 `ConfigError`——单进程不能伪装成 worker。
@@ -108,7 +110,8 @@ python -m keel run --config keel.toml         →  与上相同，只是 app 来
 
 ## 2. 事件：程序启动（监督模式）
 
-**触发**：`--workers 2` 或 `Config.workers > 1`
+**触发**：`keel run`（任何 `--workers`，含 1 和不传），或库调用传 `supervise=True` / `workers > 1`。
+CLI 把 `supervise=True` 显式传给 `api.run`，这就是"1 个 worker 也有 master"的原因：SIGHUP、配置监听、崩溃替换都在 master 里。
 
 ```
 ① keel/api.py::run()                    cfg.workers > 1 → _run_supervised(cfg, app)
@@ -629,7 +632,7 @@ h11 缓冲到上限时返回 `PAUSED`，此时并非真的到 EOF。当前实现
 ③ **`reload_mode = "restart"` 只记一条警告。**
 `_reload` 里判断后按 `strict` 继续；exec 自重启（§11.7 的 USR2 路径）没有实现。
 
-④ **单 worker 无法无损 reload。**
-`min_healthy = max(1, target * ratio)` 且 target=1 时只能是 1，替换期间必然有一个"没有健康副本"的窗口。多 worker 才谈得上零中断。
+④ **单 worker 的 reload 是无损的（已实测），但前提是新 worker 能起来。**
+`surge = 1` 让替换顺序变成"先起新的、READY 之后再 drain 旧的"，所以 target=1 时也不会出现没有健康副本的窗口（实测 2995 请求 0 失败）。真正会中断的是"新代码起不来"——那时中止 rollout，旧 worker 继续跑。
 
 ⑤ **`/debug/state` 与 `/metrics` 共用端口**，默认只绑 `127.0.0.1`；一旦 `metrics_bind` 配成 `0.0.0.0` 就会把内部拓扑暴露出去。
