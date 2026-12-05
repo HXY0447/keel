@@ -1209,6 +1209,7 @@ def export_counter(name, labels):
 ```
 
 - **访问日志异步化**：worker 内 `collections.deque(maxlen=10000)` + 专用 flusher 线程，每 100ms 或满 1000 条批量写。队列满时**丢弃并计数**（`keel_access_log_dropped_total`），绝不阻塞请求。
+- **落点**：默认 stderr；`access_log_file` 可指向文件。文件以 `O_APPEND` 打开、每批次一次 `write`（POSIX 原子追加），并每 0.5s `stat` 比对 inode 以跟随外部轮转；`access_log_max_bytes` 支持进程内按大小轮转（`<file>.lock` 保证同一时刻一个 worker 在轮转）。`SIGUSR1` = 立即重开（logrotate 的 postrotate 钩子），master 转发 `REOPEN_LOG`。写失败只计数并尝试重开，不影响请求路径。
 - **采样**：`access_log_sample_rate`（默认 1.0），只对 2xx 采样，4xx/5xx 始终记录。
 - `request_id`：若请求带 `X-Request-ID` 则沿用（需配置 `trust_request_id`），否则生成 ULID。
 - **脱敏**：`Authorization`/`Cookie`/`X-Api-Key` 默认打码。

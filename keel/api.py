@@ -84,6 +84,8 @@ def run(
     log.info(
         "running in-process (no supervisor: no SIGHUP reload, no file watching)"
     )
+    if cfg.access_log:
+        log.info("access log -> %s", cfg.access_log_file or "stderr")
     return asyncio.run(_serve(cfg, app))
 
 
@@ -131,6 +133,14 @@ async def _serve(cfg: Config, app: Any) -> int:
 
     def _stop() -> None:
         server.request_stop()
+
+    # logrotate's postrotate hook, when this process owns the access log.
+    usr1 = getattr(signal, "SIGUSR1", None)
+    if usr1 is not None:
+        try:
+            loop.add_signal_handler(usr1, server.reopen_logs)
+        except (NotImplementedError, RuntimeError, AttributeError):  # pragma: no cover
+            pass
 
     # Windows has no SIGTERM on the console: Ctrl-C arrives as SIGINT and
     # Ctrl-Break as SIGBREAK, and without a handler for the latter the default

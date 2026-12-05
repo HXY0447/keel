@@ -11,6 +11,7 @@ turn the test into a timeout.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -615,6 +616,48 @@ class SighupTests(unittest.TestCase):
             break
         self.assertIsNone(server.proc.poll(), "the server exited on SIGHUP")
         self.assertTrue(server.get().startswith(b"HTTP/1.1 200"))
+
+
+class AccessLogFileTests(unittest.TestCase):
+    """`--access-log-file` under a real master: the file, not the console."""
+
+    def test_records_are_written_to_the_file_and_not_to_stderr(self):
+        directory = Path(tempfile.mkdtemp(prefix="keel-alog-"))
+        path = directory / "access.log"
+
+        def drop() -> None:
+            for child in sorted(directory.rglob("*"), reverse=True):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+        self.addCleanup(drop)
+        server = SupervisedServer(workers=2, access_log_file=str(path))
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+        self.assertEqual(server.get().split(b"\r\n")[0], b"HTTP/1.1 200 OK")
+
+        def logged():
+            if not path.exists():
+                return False
+            return "\"path\": \"/hello\"" in path.read_text(encoding="utf-8") or (
+                "\"path\":\"/hello\"" in path.read_text(encoding="utf-8")
+            )
+
+        self.assertTrue(wait_until(logged, timeout=20.0), server.log())
+        text = path.read_text(encoding="utf-8")
+        entry = json.loads([line for line in text.splitlines() if line][0])
+        self.assertEqual(entry["path"], "/hello")
+        self.assertEqual(entry["status"], 200)
+        self.assertIn("worker", entry)
+
+        # The console log must not carry the access records any more.
+        self.assertNotIn('"logger":"keel.access"', server.log())
 
 
 if __name__ == "__main__":  # pragma: no cover

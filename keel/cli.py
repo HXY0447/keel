@@ -107,6 +107,26 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--no-lifespan", dest="lifespan", action="store_false", default=None)
     run_p.add_argument("--no-access-log", dest="access_log", action="store_false", default=None)
     run_p.add_argument(
+        "--access-log-file",
+        dest="access_log_file",
+        default=None,
+        help="write access records here instead of stderr (created if missing)",
+    )
+    run_p.add_argument(
+        "--access-log-max-bytes",
+        dest="access_log_max_bytes",
+        type=int,
+        default=None,
+        help="rotate the access log once it grows past this size (0 = never)",
+    )
+    run_p.add_argument(
+        "--access-log-backups",
+        dest="access_log_backups",
+        type=int,
+        default=None,
+        help="how many rotated access log files to keep",
+    )
+    run_p.add_argument(
         "--metrics-bind",
         dest="metrics_bind",
         default=None,

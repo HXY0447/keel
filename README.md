@@ -38,10 +38,21 @@ python -m keel run examples.hello_asgi:app --port 8000 --parser h11
 # scrape it (separate port, localhost only, on by default)
 curl -s localhost:9100/metrics | head
 
+# access records to a rotated file instead of stderr
+python -m keel run examples.hello_asgi:app --port 8000 \
+  --access-log-file /var/log/keel/access.log --access-log-max-bytes 104857600
+
 # two apps, one process (WSGI on /, ASGI on /api)
 python -m keel run --config examples/mixed.toml
 
 curl -i localhost:8000/hello
+```
+
+Framework examples (Flask / Django / FastAPI, plus a config that mounts two
+frameworks in one worker) and a script that boots and checks all of them:
+
+```bash
+python examples/verify.py          # 4 cases, 28 checks, real sockets
 ```
 
 Reload without dropping a request:
@@ -125,6 +136,7 @@ Precedence is `defaults < file < KEEL_* environment < CLI flags`.
 | WSGI streaming with credit-window backpressure (bounded memory) | done |
 | WSGI thread pool: bounded queue, 503 on saturation, abandoned-thread recovery | done |
 | Mixed WSGI + ASGI in one worker, host/mount routing, per-app lifespan | done |
+| Runs Flask, Django, FastAPI and raw WSGI/ASGI apps (`examples/`, `examples/verify.py`) | done |
 | Lifespan startup/shutdown, `state` propagation, unsupported-app fallback | done |
 | Server-generated errors: 400 / 408 / 413 / 414 / 431 / 503 | done |
 | Request smuggling rejection (`Content-Length` + `Transfer-Encoding`) | done |
@@ -138,6 +150,7 @@ Precedence is `defaults < file < KEEL_* environment < CLI flags`.
 | `/healthz`, `/readyz` (per-worker detail), optional `/debug/state` | done |
 | Cardinality budget with `__other__` folding and overflow accounting | done |
 | Structured JSON access log: async, batched, sampled, `request_id` | done |
+| Access log to stderr **or a file**, size rotation, logrotate reopen (`SIGUSR1`) | done |
 | Tracing (OTLP spans) | not planned for M3 |
 | Hot config reload: HOT-M / HOT-W / ROLL / IMMUT classification | done |
 | Rolling replacement that keeps `min_healthy` and never drops a request | done |
@@ -173,6 +186,9 @@ master  spawned worker 3 (pid=49112)
   logged and treated as `strict`.
 - A single-worker deployment cannot reload without a gap: `min_healthy` is 1 and
   the only worker must be replaced.
+- Access logs go to stderr by default; `--access-log-file` writes to a file.
+  Rotation can be internal (`--access-log-max-bytes`) or external (logrotate +
+  `SIGUSR1`, which the master forwards to every worker).
 - Tracing (OTLP spans) is not implemented; `request_id` is the correlation hook.
 - `--preload` is POSIX-only (on Windows the app is imported per worker).
 - On Windows a supervised worker must be given as `module:attribute`; an app
@@ -201,6 +217,7 @@ The implementation follows the reviewed design documents:
 | [`docs/01-architecture.md`](docs/01-architecture.md) | Process model, request lifecycle, supervisor, hot reload, graceful exit, metrics aggregation |
 | [`docs/02-modules-and-interfaces.md`](docs/02-modules-and-interfaces.md) | Module layout, interfaces, IPC protocol, config table, metric names, exit codes |
 | [`docs/03-call-flows.md`](docs/03-call-flows.md) | **Call flows by event**: startup, signals, TCP accept, HTTP request, hot reload, `/metrics`, shutdown - for reading the source |
+| [`examples/README.md`](examples/README.md) | Flask / Django / FastAPI examples and `examples/verify.py`, which boots and checks each of them |
 
 Layout:
 
@@ -235,8 +252,8 @@ Layering is enforced by review, not by tooling (yet): `protocol` must not import
 python -m unittest discover -s tests -t .
 ```
 
-289 tests, no *required* third-party test dependency (41 s, two POSIX-only tests
-skip on Windows; the Flask and httptools tests skip when those packages are
+306 tests, no *required* third-party test dependency (47 s, the SIGHUP/SIGTERM
+supervisor tests skip on Windows; the Flask and httptools tests skip when those packages are
 absent). Run the whole suite on a specific parser backend with
 `KEEL_TEST_PARSER=h11` — the CI story is "both backends, same suite". Coverage includes:
 

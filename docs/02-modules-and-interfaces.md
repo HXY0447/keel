@@ -741,6 +741,9 @@ class WorkerChannel:
 | `access_log.enabled` | bool | `true` | W | HOT-W |
 | `access_log.format` | `json\|text\|custom` | `json` | W | HOT-W |
 | `access_log.sample_rate` | float | `1.0` | W | HOT-W |
+| `access_log.file` | str | `""` | W | HOT-W |
+| `access_log.max_bytes` | int | `0` | W | HOT-W |
+| `access_log.backups` | int | `3` | W | HOT-W |
 
 M4 的 reload 相关配置（扁平实现名）：
 
@@ -754,6 +757,16 @@ M4 的 reload 相关配置（扁平实现名）：
 | `min_healthy_ratio` | `0.5` | 滚动替换期间健康副本下限（`max(1, target*ratio)`） |
 | `drain_idle_grace` | `0.25` | 连接开始 drain 后的宽限，避免把"刚 accept、请求在途"的连接关掉 |
 
+访问日志的落盘语义（M3 之后的补充）：
+
+- 默认写 **stderr**，容器/守护进程本来就收集它；配置 `access_log_file` 才写文件。
+- 文件以 `O_APPEND` 打开，**一个批次一次 `write`**：POSIX 上这一对是原子的，N 个 worker 只会交错批次、不会切断行；Windows 的 CRT 是"先 seek 再 write"，所以那里额外用**同名互斥量**串行化（不加互斥时实测三进程压测会出现拼接坏行）。
+- **每个批次写入之前**先 `stat` 比对 inode（不是写完再查）：文件被外部改名（logrotate `create` 模式）时，下一批会写进新文件而不是已经改名的旧 inode；不需要信号也会自动重开，`SIGUSR1` 仍然支持并要求立即重开（master 转发 `REOPEN_LOG` 帧）
+- `access_log_max_bytes > 0` 时自行按大小轮转（同样在写之前判断，所以触发阈值的那一批会进新文件），用 `<file>.lock` 保证同一时刻只有一个 worker 在轮转；轮转是**保留策略**，最旧的记录会被删掉。
+  多 worker 写同一个文件时，轮转瞬间落在旧 inode 上的批次会进到 `.1`，读侧需按 `ts` 排序（启动时会打印一条警告建议改用 logrotate + `SIGUSR1`）。
+- Windows 上文件用 `CreateFileW(FILE_APPEND_DATA, SHARE_READ|WRITE|DELETE)` 打开：没有 `FILE_SHARE_DELETE` 时，任何其他 worker 持有同一个文件都会让 `os.replace` 失败，轮转在多人进程下永远不生效（这是实测发现的）。
+- 写失败（磁盘满、fd 失效）只累加 `write_errors` 并尝试重开，**绝不把异常抛回请求路径**，也不会让 flusher 线程死掉
+
 **M3 实现说明**：上面是设计里的嵌套键，实现按 M0 以来一致的扁平风格落地，TOML 与 CLI 都用扁平名：
 
 | 扁平键 | CLI | 说明 |
@@ -762,6 +775,9 @@ M4 的 reload 相关配置（扁平实现名）：
 | `metrics_bind` | `--metrics-bind 127.0.0.1:9100` | `off`/空串也可关闭 |
 | `enable_debug_endpoints` | `--enable-debug-endpoints` | 额外开放 `/debug/state` |
 | `access_log` | `--no-access-log` | 开关 |
+| `access_log_file` | `--access-log-file /var/log/keel/access.log` | 空串 = stderr（默认）；父目录不存在时配置校验失败 |
+| `access_log_max_bytes` | `--access-log-max-bytes 104857600` | 0 = 不在进程内轮转（交给 logrotate + `SIGUSR1`） |
+| `access_log_backups` | `--access-log-backups 5` | 保留 `access.log.1 … .N` |
 | `access_log_sample_rate` | `--access-log-sample-rate 0.1` | 只对 2xx 生效，4xx/5xx 必记 |
 | `trust_request_id` | — | 是否采信 `X-Request-ID`（默认开） |
 

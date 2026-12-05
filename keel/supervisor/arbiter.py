@@ -180,6 +180,16 @@ class Arbiter:
         self._selector.register(self._hub.wakeup, selectors.EVENT_READ, "wakeup")
         self._start_endpoint()
         self._start_watcher()
+        if cfg.access_log:
+            # Workers write the records; the master only owns the decision.
+            log.info("access log -> %s", cfg.access_log_file or "stderr")
+            if cfg.access_log_file and cfg.access_log_max_bytes and cfg.workers > 1:
+                log.warning(
+                    "in-process rotation with %d workers writing one file can "
+                    "reorder records around a rotation; prefer logrotate + "
+                    "SIGUSR1, or --workers 1 for strict ordering",
+                    cfg.workers,
+                )
         log.info(
             "master started (pid=%d, workers=%d, %s)",
             os.getpid(),
@@ -376,6 +386,9 @@ class Arbiter:
             elif sig == getattr(signal, "SIGHUP", None):
                 self._request_reload("SIGHUP")
             elif sig == getattr(signal, "SIGUSR1", None):
+                # logrotate's postrotate hook: reopen the files, then dump state
+                # so the same signal remains useful for diagnostics.
+                self._broadcast_reopen()
                 self._dump_state()
             elif sig == getattr(signal, "SIGWINCH", None):
                 # The conventional "restart workers gracefully" signal: no
@@ -394,6 +407,16 @@ class Arbiter:
             return
         log.info("shutting down (%s)", reason)
         self._stopping = True
+
+    def _broadcast_reopen(self) -> None:
+        for handle in list(self.table.live()):
+            channel = handle.channel
+            if channel is None:  # pragma: no cover - mid-teardown
+                continue
+            try:
+                channel.ctl.send_json(Message.REOPEN_LOG, {})
+            except ChannelFull:  # pragma: no cover - wedged worker
+                log.warning("worker %d missed the reopen request", handle.wid)
 
     def _dump_state(self) -> None:  # pragma: no cover - diagnostic
         log.warning(

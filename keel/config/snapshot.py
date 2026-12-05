@@ -7,6 +7,8 @@ hot reload tractable later.
 
 from __future__ import annotations
 
+import os
+
 import dataclasses
 import hashlib
 import json
@@ -106,6 +108,14 @@ class Config:
     metrics_bind: str = "127.0.0.1:9100"
     enable_debug_endpoints: bool = False
     access_log_sample_rate: float = 1.0
+    #: Where access records go. Empty (the default) means stderr, which is what
+    #: a container runtime or supervisor captures anyway.
+    access_log_file: str = ""
+    #: Rotate the file once it exceeds this many bytes (0 disables in-process
+    #: rotation; use logrotate + SIGHUP/USR1 instead).
+    access_log_max_bytes: int = 0
+    #: How many rotated files to keep (``access.log.1`` .. ``access.log.N``).
+    access_log_backups: int = 3
     trust_request_id: bool = True
 
     # ---- derived / bookkeeping -----------------------------------------
@@ -215,6 +225,16 @@ class Config:
             raise ConfigValidationError("reload_throttle_max must be >= 1")
         if not 0.0 <= self.access_log_sample_rate <= 1.0:
             raise ConfigValidationError("access_log_sample_rate must be within [0, 1]")
+        if self.access_log_max_bytes < 0:
+            raise ConfigValidationError("access_log_max_bytes must be >= 0 (0 disables rotation)")
+        if self.access_log_backups < 1:
+            raise ConfigValidationError("access_log_backups must be >= 1")
+        if self.access_log_file:
+            parent = os.path.dirname(os.path.abspath(self.access_log_file))
+            if parent and not os.path.isdir(parent):
+                raise ConfigValidationError(
+                    f"access_log_file: directory does not exist: {parent}"
+                )
         if self.metrics_bind and self.metrics_bind.lower() not in ("off", "none"):
             host, _, port = self.metrics_bind.rpartition(":")
             if not port.isdigit():

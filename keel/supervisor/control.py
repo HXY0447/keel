@@ -53,6 +53,8 @@ class Message(IntEnum):
     CONFIG = 0x22
     #: worker -> master: that configuration is live
     CONFIG_ACK = 0x23
+    #: master -> worker: reopen the access log (logrotate sent SIGUSR1)
+    REOPEN_LOG = 0x24
     STATS = 0x60
 
 

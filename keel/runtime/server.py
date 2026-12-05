@@ -60,24 +60,12 @@ class Server:
         #: Name of the single application, if there is only one. Empty when a
         #: router is in charge (the matched mount's name is used per request).
         self.app_name = ""
-        self.access = (
-            access
-            if access is not None
-            else (
-                AccessLogger(
-                    worker=worker_label,
-                    sample_rate=config.access_log_sample_rate,
-                    on_drop=self._note_access_drop,
-                )
-                if config.access_log
-                else None
-            )
-        )
+        self._worker_label = worker_label
+        self.access = access if access is not None else self._build_access_logger(config)
         # A listener only exists when the process is a supervised worker: that
         # is the one case where dying is a recovery strategy (the master spawns
         # a replacement), so it also gates WSGI thread recycling.
         self.supervised = listener is not None
-        self._worker_label = worker_label
         self.router = None
         self.adapter = None
         self.lifespan = None
@@ -311,6 +299,25 @@ class Server:
         # with the process instead of being joined. The reference is kept so a
         # test (or a future shutdown that can afford to wait) can still join it.
 
+    def _build_access_logger(self, config):
+        """One place that knows how an access log is configured."""
+        if not config.access_log:
+            return None
+        return AccessLogger(
+            path=config.access_log_file or None,
+            max_bytes=config.access_log_max_bytes,
+            backups=config.access_log_backups,
+            worker=self._worker_label,
+            sample_rate=config.access_log_sample_rate,
+            on_drop=self._note_access_drop,
+        )
+
+    def reopen_logs(self) -> None:
+        """Rotate-and-reopen support: logrotate's postrotate hook lands here."""
+        if self.access is not None:
+            self.access.reopen()
+            log.info("access log reopened (%s)", self.access.path or "stderr")
+
     def _note_access_drop(self, count: int) -> None:
         """Visible cost of a full log queue, so it can be alerted on."""
         self.metrics.counter(
@@ -441,18 +448,27 @@ class Server:
 
             setup_logging(fresh.log_level)
             log.info("log level is now %s", fresh.log_level)
+        old_path = (old.access_log_file, old.access_log_max_bytes, old.access_log_backups)
+        new_path = (fresh.access_log_file, fresh.access_log_max_bytes, fresh.access_log_backups)
         if self.access is not None and not fresh.access_log:
             self.access.close()
             self.access = None
             log.info("access log disabled")
         elif self.access is None and fresh.access_log:
-            self.access = AccessLogger(
-                worker=self._worker_label,
-                sample_rate=fresh.access_log_sample_rate,
-                on_drop=self._note_access_drop,
-            )
-            log.info("access log enabled")
+            self.access = self._build_access_logger(fresh)
+            log.info("access log enabled -> %s", fresh.access_log_file or "stderr")
         elif self.access is not None:
+            if old_path != new_path:
+                # Point the existing logger at the new destination: the queue
+                # and the flusher thread survive, no records are lost.
+                self.access.reconfigure(
+                    path=fresh.access_log_file or None,
+                    max_bytes=fresh.access_log_max_bytes,
+                    backups=fresh.access_log_backups,
+                )
+                log.info(
+                    "access log -> %s", fresh.access_log_file or "stderr"
+                )
             self.access.set_sample_rate(fresh.access_log_sample_rate)
         log.info("configuration applied in place (worker %d)", os.getpid())
 

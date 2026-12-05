@@ -390,6 +390,8 @@ class WorkerRuntime:
             self._send_metrics(_safe_json(frame).get("id"))
         elif frame.kind == Message.CONFIG:
             self._apply_config(frame)
+        elif frame.kind == Message.REOPEN_LOG:
+            self.server.reopen_logs()
         else:
             log.debug("ignoring control frame 0x%02x", frame.kind)
 

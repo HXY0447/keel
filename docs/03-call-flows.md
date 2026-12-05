@@ -205,7 +205,7 @@ _select → _tick → _read_pipes(now) → channel.hb.recv() 拿到帧
               · 第二个 SIGINT → self._force = True（跳过 drain 预算）
       SIGHUP                                  → _request_reload("SIGHUP")     → §6
       SIGWINCH                                → _request_reload(..., force_rollout=True) → §6
-      SIGUSR1                                 → _dump_state()
+      SIGUSR1                                 → _broadcast_reopen()（logrotate 重开日志）+ _dump_state()
       SIGTTIN / SIGTTOU                       → 仅日志（动态扩缩容未实现）
 ```
 
@@ -342,7 +342,7 @@ await app(cycle.scope, cycle.receive, cycle.send)
 ③ self._cycle = None
 ④ _record_request(start, cycle, started)
       · metrics: keel_requests_total{method,route,status}++ / keel_request_duration_seconds
-      · access log: server.access.record(...)（只入队，不格式化）
+      · access log: server.access.record(...)（只入队；flusher 线程按 100ms/1000 条批量写到 stderr 或 access_log_file）
 ⑤ 决定连接去留：
       · self._draining → return False → _process 里 close()
       · _keep_alive    → arm idle_timeout，return True（继续处理下一条）
