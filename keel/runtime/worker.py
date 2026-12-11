@@ -50,6 +50,15 @@ from keel.supervisor.control import (
 
 log = get_logger("runtime.worker")
 
+
+def _signal_name(signum) -> str:
+    import signal as _signal
+
+    try:
+        return _signal.Signals(int(signum)).name
+    except (ValueError, TypeError):  # pragma: no cover - platform specific
+        return f"signal {signum}"
+
 PROTO_VERSION = 1
 #: Loop lag above which the heartbeat sets the "lagging" flag. 50 ms is already
 #: visible to clients; the heartbeat timeout is orders of magnitude larger, so
@@ -322,14 +331,21 @@ class WorkerRuntime:
                             self._on_stop_signal, s
                         ),
                     )
-                except (ValueError, OSError):  # pragma: no cover
-                    pass
+                except (ValueError, OSError) as exc:  # pragma: no cover
+                    # The master drains us over the control channel, so this
+                    # only affects signals sent to the worker directly.
+                    log.warning(
+                        "worker cannot handle %s: %s (it can still be drained "
+                        "by the supervisor)",
+                        _signal_name(s),
+                        exc,
+                    )
         usr1 = getattr(signal, "SIGUSR1", None)
         if usr1 is not None:
             try:
                 self.loop.add_signal_handler(usr1, self._dump_state)
-            except (NotImplementedError, RuntimeError):  # pragma: no cover
-                pass
+            except (NotImplementedError, RuntimeError) as exc:  # pragma: no cover
+                log.debug("SIGUSR1 state dump is unavailable here (%s)", exc)
 
     def _on_stop_signal(self, signum: int) -> None:
         if not self._stop.is_set():

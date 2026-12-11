@@ -24,7 +24,18 @@ import socket
 from collections import deque
 from typing import Iterable
 
+from keel.log import get_logger
+
+log = get_logger("supervisor.signals")
+
 __all__ = ["SignalHub"]
+
+
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:  # pragma: no cover - platform specific number
+        return f"signal {signum}"
 
 
 def _default_signals() -> list[int]:
@@ -86,8 +97,17 @@ class SignalHub:
             try:
                 self._old[sig] = signal.getsignal(sig)
                 signal.signal(sig, self._handle)
-            except (ValueError, OSError, RuntimeError):  # pragma: no cover
-                # Not the main thread, or the signal does not exist here.
+            except (ValueError, OSError, RuntimeError) as exc:
+                # Not the main thread, or the signal does not exist here. Say
+                # so: "SIGHUP does nothing" is otherwise indistinguishable from
+                # "the reload is broken".
+                log.warning(
+                    "cannot handle %s: %s; a %s sent to this process will "
+                    "use the default action",
+                    _signal_name(sig),
+                    exc,
+                    _signal_name(sig),
+                )
                 continue
         self._installed = True
 
@@ -96,8 +116,8 @@ class SignalHub:
             for sig, old in self._old.items():
                 try:
                     signal.signal(sig, old)  # type: ignore[arg-type]
-                except (ValueError, OSError, RuntimeError):  # pragma: no cover
-                    pass
+                except (ValueError, OSError, RuntimeError) as exc:  # pragma: no cover
+                    log.debug("cannot restore the handler for %s: %s", _signal_name(sig), exc)
             self._old.clear()
             self._installed = False
         for sock in (self._read, self._write):

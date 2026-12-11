@@ -117,6 +117,63 @@ def _run_supervised(cfg: Config, app: Any) -> int:
         return int(exc.exit_code)
 
 
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:  # pragma: no cover - platform specific number
+        return f"signal {signum}"
+
+
+def _stop_signals() -> list[int]:
+    """Signals that must drain the server before the process exits.
+
+    Windows has no SIGTERM on the console: Ctrl-C arrives as SIGINT and
+    Ctrl-Break as SIGBREAK, and without a handler for the latter the default CRT
+    action terminates the process without draining anything.
+    """
+    signals = [signal.SIGINT, signal.SIGTERM]
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        signals.append(sigbreak)
+    return signals
+
+
+def _install_stop_signals(loop, stop) -> list[int]:
+    """Install stop handlers, preferring the loop's own mechanism.
+
+    Returns the signals that are actually handled. A signal that could not be
+    installed is *reported* rather than ignored: the process then dies on the
+    default action, without draining - which looks like "the server ignores
+    Ctrl-C and then vanishes", the least diagnosable failure there is.
+    """
+    installed: list[int] = []
+    for sig in _stop_signals():
+        loop_error: BaseException | None = None
+        try:
+            loop.add_signal_handler(sig, stop)
+            installed.append(sig)
+            continue
+        except (NotImplementedError, RuntimeError, AttributeError) as exc:
+            # Windows, or not the main thread: fall back to a plain handler.
+            loop_error = exc
+        try:
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop))
+            installed.append(sig)
+        except (ValueError, OSError) as exc:
+            loop_reason = type(loop_error).__name__
+            if str(loop_error):
+                loop_reason = f"{loop_reason}: {loop_error}"
+            log.warning(
+                "cannot install a handler for %s: %s (the loop's own mechanism "
+                "also failed - %s). This process will not drain on that signal; "
+                "the default action applies.",
+                _signal_name(sig),
+                exc,
+                loop_reason,
+            )
+    return installed
+
+
 async def _serve(cfg: Config, app: Any) -> int:
     setup_logging(cfg.log_level)
     app_obj = None
@@ -129,7 +186,6 @@ async def _serve(cfg: Config, app: Any) -> int:
 
     server = Server(cfg, app_obj)
     loop = asyncio.get_running_loop()
-    installed: list[int] = []
 
     def _stop() -> None:
         server.request_stop()
@@ -139,27 +195,12 @@ async def _serve(cfg: Config, app: Any) -> int:
     if usr1 is not None:
         try:
             loop.add_signal_handler(usr1, server.reopen_logs)
-        except (NotImplementedError, RuntimeError, AttributeError):  # pragma: no cover
-            pass
+        except (NotImplementedError, RuntimeError, AttributeError) as exc:
+            # Not fatal: the sink also reopens by itself when it notices the
+            # file was rotated, so this only loses the explicit trigger.
+            log.debug("SIGUSR1 reopen is unavailable here (%s)", exc)
 
-    # Windows has no SIGTERM on the console: Ctrl-C arrives as SIGINT and
-    # Ctrl-Break as SIGBREAK, and without a handler for the latter the default
-    # CRT action terminates the process without draining anything.
-    stop_signals = [signal.SIGINT, signal.SIGTERM]
-    sigbreak = getattr(signal, "SIGBREAK", None)
-    if sigbreak is not None:
-        stop_signals.append(sigbreak)
-    for sig in stop_signals:
-        try:
-            loop.add_signal_handler(sig, _stop)
-            installed.append(sig)
-        except (NotImplementedError, RuntimeError, AttributeError):
-            # Windows / non-main thread: fall back to a plain handler.
-            try:
-                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(_stop))
-                installed.append(sig)
-            except (ValueError, OSError):  # pragma: no cover
-                pass
+    installed = _install_stop_signals(loop, _stop)
 
     try:
         await server.serve()
@@ -178,6 +219,6 @@ async def _serve(cfg: Config, app: Any) -> int:
         for sig in installed:
             try:
                 loop.remove_signal_handler(sig)
-            except (NotImplementedError, RuntimeError):  # pragma: no cover
-                pass
+            except (NotImplementedError, RuntimeError) as exc:  # pragma: no cover
+                log.debug("cannot remove the handler for %s: %s", _signal_name(sig), exc)
     return int(ExitCode.OK)

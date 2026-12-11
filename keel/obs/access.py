@@ -203,6 +203,7 @@ class FileSink:
         self._fd = -1
         self._inode: int | None = None
         self._mutex = _NamedMutex(_mutex_name(self.path)) if os.name == "nt" else None
+        self._rotate_failed = False
         self._open()  # raises OSError: an unwritable log is a startup failure
 
     # ---- lifecycle -----------------------------------------------------
@@ -317,12 +318,23 @@ class FileSink:
                 if os.path.exists(source):
                     os.replace(source, target)
             self._open()
-        except OSError:  # pragma: no cover - rename failed (permissions)
+        except OSError as exc:  # pragma: no cover - rename failed (permissions)
+            if not self._rotate_failed:
+                # A rotation that silently never happens is indistinguishable
+                # from "rotation is not configured" - say it once.
+                self._rotate_failed = True
+                log.warning(
+                    "cannot rotate the access log %s: %s; it keeps growing",
+                    self.path,
+                    exc,
+                )
             try:
                 if self._fd < 0:
                     self._open()
             except OSError:
                 pass
+        else:
+            self._rotate_failed = False
         finally:
             try:
                 os.unlink(lock)
@@ -385,6 +397,9 @@ class AccessLogger:
         self.dropped = 0
         self.sampled_out = 0
         self.write_errors = 0
+        #: One warning per failure streak, not per record: a full disk would
+        #: otherwise produce a warning every 100ms and bury the first one.
+        self._write_failed = False
         if start:
             self._thread = threading.Thread(
                 target=self._run, name="keel-access-log", daemon=True
@@ -477,19 +492,36 @@ class AccessLogger:
         # rotation on the next flush.
         try:
             self._sink.maintain()
-        except Exception:  # pragma: no cover - rotation must not kill the thread
+        except Exception as exc:  # pragma: no cover - rotation must not kill the thread
             self.write_errors += 1
+            self._report_write_error(exc, "maintenance")
         try:
             self._sink.write(payload)
-        except OSError:
+        except OSError as exc:
             # Full disk, revoked mount, closed fd. A dead flusher thread would
             # stop logging silently, so the failure is counted and the thread
             # keeps going; the next maintain() reopens if it can.
             self.write_errors += 1
+            self._report_write_error(exc, "write")
             try:
                 self._sink.reopen()
             except OSError:  # pragma: no cover - still broken
                 pass
+        else:
+            self._write_failed = False
+
+    def _report_write_error(self, exc: BaseException, phase: str) -> None:
+        """Say it once per outage: silence here looks like "no traffic"."""
+        if self._write_failed:
+            return
+        self._write_failed = True
+        log.warning(
+            "access log to %s failed during %s (%s); records are dropped until "
+            "it recovers",
+            self._path or "stderr",
+            phase,
+            exc,
+        )
 
     def set_sample_rate(self, rate: float) -> None:
         self._sample_rate = max(0.0, min(1.0, rate))
