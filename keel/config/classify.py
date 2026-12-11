@@ -85,6 +85,10 @@ _WORKER = frozenset(
         "access_log_max_bytes",
         "access_log_backups",
         "trust_request_id",
+        # A new certificate can be loaded into the live context: the next
+        # handshake uses it, established connections keep theirs.
+        "tls_certfile",
+        "tls_keyfile",
         "request_timeout",
         "header_timeout",
         "body_timeout",
@@ -127,6 +131,15 @@ _ROLL = frozenset(
         "apps",
         "lifespan",
         "lifespan_timeout",
+        # TLS stack parameters need new contexts, and contexts are owned by the
+        # listener that created them.
+        "tls_ciphers",
+        "tls_min_version",
+        "tls_alpn",
+        "tls_client_ca",
+        "tls_client_auth",
+        "tls_handshake_timeout",
+        "tls_sni",
     }
 )
 

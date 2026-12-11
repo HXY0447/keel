@@ -660,5 +660,70 @@ class AccessLogFileTests(unittest.TestCase):
         self.assertNotIn('"logger":"keel.access"', server.log())
 
 
+class TlsReloadTests(unittest.TestCase):
+    """A renewed certificate must reach the workers without a restart.
+
+    This is the operational path: certbot drops new files, the config is edited
+    (or the same paths are re-read), SIGHUP - and the *next* handshake presents
+    the new chain while established connections keep theirs.
+    """
+
+    def write_config(self, path: Path, cert: str, key: str) -> None:
+        path.write_text(
+            "workers = 2\n"
+            "reload_interval = 0.2\n"
+            "reload_debounce = 0.05\n"
+            f"tls_certfile = {cert!r}\n"
+            f"tls_keyfile = {key!r}\n"
+            f"[[apps]]\nname = \"web\"\nmodule = \"{APP}\"\n",
+            encoding="utf-8",
+        )
+
+    def test_a_new_certificate_is_presented_after_a_reload(self):
+        from tests.support import CERT, CERT2, KEY, KEY2, cert_der, peer_cert_der, tls_request
+
+        path = Path(tempfile.mkstemp(prefix="keel-tls-", suffix=".toml")[1])
+
+        def drop() -> None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        self.addCleanup(drop)
+        self.write_config(path, CERT, KEY)
+
+        server = SupervisedServer(config=path, workers=2)
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+
+        port = server.port
+        self.assertEqual(peer_cert_der(port), cert_der(CERT))
+        self.assertTrue(tls_request(port, "/hello").startswith(b"HTTP/1.1 200"))
+        pids_before = sorted(server.alive_worker_pids())
+
+        self.write_config(path, CERT2, KEY2)
+        reloaded = wait_until(
+            lambda: "TLS certificate reloaded" in server.log(), timeout=60.0
+        )
+        self.assertTrue(reloaded, server.log())
+
+        self.assertEqual(
+            peer_cert_der(port),
+            cert_der(CERT2),
+            "the next handshake must present the new certificate",
+        )
+        self.assertEqual(
+            sorted(server.alive_worker_pids()),
+            pids_before,
+            "a certificate change is HOT-W: no worker may be replaced",
+        )
+        # Verify the new chain end to end: server2 is issued to other.test, so a
+        # hostname-checking client has to ask for that name.
+        self.assertTrue(
+            tls_request(port, "/hello", host="other.test").startswith(b"HTTP/1.1 200")
+        )
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

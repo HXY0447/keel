@@ -35,6 +35,11 @@ python -m keel run examples.hello_wsgi:app --port 8000 --threads 8
 # force a parser backend (default: auto = httptools if installed, else h11)
 python -m keel run examples.hello_asgi:app --port 8000 --parser h11
 
+# HTTPS (the certificates in tests/certs are throwaway fixtures)
+python -m keel run examples.hello_asgi:app --port 8443 \
+  --tls-certfile tests/certs/server.crt --tls-keyfile tests/certs/server.key
+curl --cacert tests/certs/ca.crt https://localhost:8443/hello
+
 # scrape it (separate port, localhost only, on by default)
 curl -s localhost:9100/metrics | head
 
@@ -137,6 +142,7 @@ Precedence is `defaults < file < KEEL_* environment < CLI flags`.
 | WSGI thread pool: bounded queue, 503 on saturation, abandoned-thread recovery | done |
 | Mixed WSGI + ASGI in one worker, host/mount routing, per-app lifespan | done |
 | Runs Flask, Django, FastAPI and raw WSGI/ASGI apps (`examples/`, `examples/verify.py`) | done |
+| Server-side TLS: cert/key, min version, ciphers, ALPN, mutual TLS, SNI, hot certificate reload | done |
 | Lifespan startup/shutdown, `state` propagation, unsupported-app fallback | done |
 | Server-generated errors: 400 / 408 / 413 / 414 / 431 / 503 | done |
 | Request smuggling rejection (`Content-Length` + `Transfer-Encoding`) | done |
@@ -189,6 +195,11 @@ master  spawned worker 3 (pid=49112)
 - Access logs go to stderr by default; `--access-log-file` writes to a file.
   Rotation can be internal (`--access-log-max-bytes`) or external (logrotate +
   `SIGUSR1`, which the master forwards to every worker).
+- TLS terminates HTTP/1.1 only: ALPN advertises just `http/1.1`, and asking for
+  `h2` in the config is rejected (HTTP/2 is not implemented). No OCSP stapling,
+  no TLS over unix sockets.
+- A renewed certificate is picked up by `SIGHUP` (or the config watcher) and
+  applies to the *next* handshake; established connections keep their chain.
 - Tracing (OTLP spans) is not implemented; `request_id` is the correlation hook.
 - `--preload` is POSIX-only (on Windows the app is imported per worker).
 - On Windows a supervised worker must be given as `module:attribute`; an app
@@ -252,7 +263,7 @@ Layering is enforced by review, not by tooling (yet): `protocol` must not import
 python -m unittest discover -s tests -t .
 ```
 
-306 tests, no *required* third-party test dependency (47 s, the SIGHUP/SIGTERM
+336 tests, no *required* third-party test dependency (51 s, the SIGHUP/SIGTERM
 supervisor tests skip on Windows; the Flask and httptools tests skip when those packages are
 absent). Run the whole suite on a specific parser backend with
 `KEEL_TEST_PARSER=h11` — the CI story is "both backends, same suite". Coverage includes:

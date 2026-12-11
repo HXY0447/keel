@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from keel.apps.factory import build_adapter
+from keel.net.tls import TlsBundle, tls_enabled
 from keel.obs.access import AccessLogger
 from keel.errors import BindError, ConfigError, ExitCode
 from keel.log import get_logger
@@ -61,6 +62,9 @@ class Server:
         #: router is in charge (the matched mount's name is used per request).
         self.app_name = ""
         self._worker_label = worker_label
+        # Built eagerly: a certificate that cannot be loaded is a startup error,
+        # not something to discover on the first handshake.
+        self.tls = TlsBundle(config) if tls_enabled(config) else None
         self.access = access if access is not None else self._build_access_logger(config)
         # A listener only exists when the process is a supervised worker: that
         # is the one case where dying is a recovery strategy (the master spawns
@@ -177,24 +181,45 @@ class Server:
             "workers": 1,
         }
 
+    @property
+    def ssl_context(self):
+        return self.tls.context if self.tls is not None else None
+
+    def _tls_kwargs(self) -> dict:
+        """Keywords every ``create_server`` call needs when TLS is on."""
+        if self.tls is None:
+            return {}
+        return {
+            "ssl": self.tls.context,
+            "ssl_handshake_timeout": self.config.tls_handshake_timeout,
+        }
+
     async def _create_listener(self, loop: asyncio.AbstractEventLoop):
         cfg = self.config
+        tls = self._tls_kwargs()
         if self.listener is not None:
             if _THREADED_ACCEPT:
                 # Never hand a socket that several processes call accept() on
-                # to the event loop; see ``_start_acceptor_thread``.
+                # to the event loop; see ``_start_acceptor_thread``. TLS is
+                # applied per accepted connection in ``_adopt_connection``.
                 self._loop = loop
                 self._start_acceptor_thread()
                 return None
             # Shared with the master and sibling workers. ``create_server``
             # takes ownership of the object but not of the bind.
             return await loop.create_server(
-                self._factory, sock=self.listener, backlog=cfg.backlog
+                self._factory, sock=self.listener, backlog=cfg.backlog, **tls
             )
         if cfg.fd is not None:
             sock = socket.socket(fileno=cfg.fd)
-            return await loop.create_server(self._factory, sock=sock, backlog=cfg.backlog)
+            return await loop.create_server(
+                self._factory, sock=sock, backlog=cfg.backlog, **tls
+            )
         if cfg.uds:
+            if tls:
+                # A unix socket is already a local channel; encrypting it buys
+                # nothing and asyncio cannot serve TLS over one.
+                raise ConfigError("TLS cannot be combined with a unix socket")
             return await loop.create_unix_server(
                 self._factory, path=cfg.uds, backlog=cfg.backlog
             )
@@ -204,6 +229,7 @@ class Server:
             port=cfg.port,
             backlog=cfg.backlog,
             reuse_address=True,
+            **tls,
         )
 
     async def serve(self) -> None:
@@ -259,6 +285,15 @@ class Server:
         self._acceptor.start()
         log.debug("accepting on a dedicated thread (shared listener)")
 
+    def _accepted_socket_kwargs(self) -> dict:
+        """TLS for a socket accepted outside the event loop."""
+        if self.tls is None:
+            return {}
+        return {
+            "ssl": self.tls.context,
+            "ssl_handshake_timeout": self.config.tls_handshake_timeout,
+        }
+
     def _adopt(self, conn: socket.socket) -> None:
         """Loop side: turn a raw accepted socket into a protocol + transport."""
         if self._loop is None:
@@ -272,13 +307,16 @@ class Server:
         assert self._loop is not None
         try:
             _transport, protocol = await self._loop.connect_accepted_socket(
-                self._factory, conn
+                self._factory,
+                conn,
+                **self._accepted_socket_kwargs(),
             )
         except asyncio.CancelledError:  # pragma: no cover - shutdown
             _close_quietly(conn)
             raise
         except OSError as exc:
-            # The client may have vanished between accept() and adoption; the
+            # The client may have vanished between accept() and adoption, or the
+            # TLS handshake failed (SSLError is an OSError). Either way the
             # connection was never registered, so nothing else can clean it up.
             _close_quietly(conn)
             log.debug("dropped a connection that could not be adopted: %s", exc)
@@ -311,6 +349,11 @@ class Server:
             sample_rate=config.access_log_sample_rate,
             on_drop=self._note_access_drop,
         )
+
+    def reload_certificates(self) -> None:
+        """Re-read the certificate files (rotation without a config change)."""
+        if self.tls is not None:
+            self.tls.reload_certificates(self.config)
 
     def reopen_logs(self) -> None:
         """Rotate-and-reopen support: logrotate's postrotate hook lands here."""
@@ -448,6 +491,15 @@ class Server:
 
             setup_logging(fresh.log_level)
             log.info("log level is now %s", fresh.log_level)
+        if (
+            self.tls is not None
+            and (old.tls_certfile, old.tls_keyfile)
+            != (fresh.tls_certfile, fresh.tls_keyfile)
+        ):
+            # Same context object, new chain: the next handshake presents the
+            # new certificate and established connections are untouched.
+            self.tls.reload_certificates(fresh)
+
         old_path = (old.access_log_file, old.access_log_max_bytes, old.access_log_backups)
         new_path = (fresh.access_log_file, fresh.access_log_max_bytes, fresh.access_log_backups)
         if self.access is not None and not fresh.access_log:

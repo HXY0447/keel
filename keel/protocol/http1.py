@@ -64,6 +64,7 @@ class HTTP1Protocol(asyncio.Protocol):
         self._request_id = ""
         self._app_name = ""
         self._http_version = "1.1"
+        self._secure = False
         self._connected_at = 0.0
 
         self._data_event = asyncio.Event()
@@ -76,6 +77,10 @@ class HTTP1Protocol(asyncio.Protocol):
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
         self._loop = asyncio.get_running_loop()
+        try:
+            self._secure = transport.get_extra_info("ssl_object") is not None
+        except (AttributeError, NotImplementedError):  # pragma: no cover
+            self._secure = False
         self._connected_at = time.monotonic()
         try:
             transport.set_write_buffer_limits(high=_HIGH_WATERMARK)
@@ -104,7 +109,9 @@ class HTTP1Protocol(asyncio.Protocol):
         if self.parser is not None and not self._closed:
             self.parser.feed_data(b"")
         self._data_event.set()
-        return True
+        # Half-close is a TCP concept. Over TLS asyncio ignores a True return and
+        # logs a warning, so say "close after EOF" instead of pretending.
+        return not self._secure
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._requests == 0 and self._draining:

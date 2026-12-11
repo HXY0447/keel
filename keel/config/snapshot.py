@@ -17,6 +17,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+#: Protocols keel can actually serve over TLS. Advertising more than this
+#: (h2, for instance) invites a client to negotiate something we cannot speak.
+SUPPORTED_ALPN = frozenset({"http/1.1"})
+#: Versions a server may be configured with. 1.0/1.1 are deprecated and are
+#: rejected rather than warned about: there is no good reason to enable them.
+ALLOWED_TLS_VERSIONS = frozenset({"TLSv1.2", "TLSv1.3"})
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     # ---- binding -------------------------------------------------------
@@ -47,6 +55,26 @@ class Config:
     master_tick: float = 0.2
     #: Floor on healthy workers during a rolling replacement.
     min_healthy_ratio: float = 0.5
+
+    # ---- TLS -------------------------------------------------------------
+    #: Server certificate and its key. Both or neither; empty disables TLS.
+    tls_certfile: str = ""
+    tls_keyfile: str = ""
+    #: OpenSSL cipher list for TLS 1.2 and below (TLS 1.3 suites are not
+    #: configurable through Python's ssl module).
+    tls_ciphers: str = ""
+    #: Minimum acceptable protocol version. 1.0/1.1 are rejected outright.
+    tls_min_version: str = "TLSv1.2"
+    #: ALPN protocols to advertise. Only http/1.1 is implemented.
+    tls_alpn: tuple[str, ...] = ("http/1.1",)
+    #: Client-certificate verification: "" disables it, otherwise a CA file.
+    tls_client_ca: str = ""
+    #: "none" | "optional" | "required" (mutual TLS needs "required").
+    tls_client_auth: str = "none"
+    #: How long a TLS handshake may take before the connection is dropped.
+    tls_handshake_timeout: float = 10.0
+    #: Extra certificates selected by SNI: [{"host": ..., "certfile": ..., "keyfile": ...}]
+    tls_sni: tuple[dict[str, Any], ...] = ()
 
     # ---- reload (M4) ----------------------------------------------------
     #: How often the master looks for changed files (0 disables watching).
@@ -130,6 +158,55 @@ class Config:
         if isinstance(self.apps, list):
             object.__setattr__(self, "apps", tuple(self.apps))
 
+    def _validate_tls(self) -> None:
+        from keel.errors import ConfigValidationError
+
+        if bool(self.tls_certfile) != bool(self.tls_keyfile):
+            raise ConfigValidationError(
+                "tls_certfile and tls_keyfile must be set together"
+            )
+        for label, path in (
+            ("tls_certfile", self.tls_certfile),
+            ("tls_keyfile", self.tls_keyfile),
+            ("tls_client_ca", self.tls_client_ca),
+        ):
+            if not path:
+                continue
+            if not os.path.isfile(path):
+                raise ConfigValidationError(f"{label}: file does not exist: {path}")
+        if self.tls_min_version not in ALLOWED_TLS_VERSIONS:
+            raise ConfigValidationError(
+                f"tls_min_version must be one of {sorted(ALLOWED_TLS_VERSIONS)}; "
+                f"TLS 1.0/1.1 are not acceptable for a server"
+            )
+        if self.tls_client_auth not in ("none", "optional", "required"):
+            raise ConfigValidationError(
+                "tls_client_auth must be one of none, optional, required"
+            )
+        if self.tls_client_auth != "none" and not self.tls_client_ca:
+            raise ConfigValidationError(
+                "tls_client_auth requires tls_client_ca (the CA to verify against)"
+            )
+        for entry in self.tls_sni:
+            missing = {"host", "certfile", "keyfile"} - set(entry)
+            if missing:
+                raise ConfigValidationError(
+                    f"tls_sni entries need {sorted(missing)}: {entry!r}"
+                )
+            for key in ("certfile", "keyfile"):
+                if not os.path.isfile(str(entry[key])):
+                    raise ConfigValidationError(
+                        f"tls_sni {entry['host']}: {key} does not exist: {entry[key]}"
+                    )
+        for protocol in self.tls_alpn:
+            if protocol not in SUPPORTED_ALPN:
+                raise ConfigValidationError(
+                    f"tls_alpn: {protocol!r} is not implemented "
+                    f"(available: {sorted(SUPPORTED_ALPN)})"
+                )
+        if self.tls_handshake_timeout <= 0:
+            raise ConfigValidationError("tls_handshake_timeout must be > 0")
+
     def merge(self, **changes: Any) -> "Config":
         """Return a new snapshot with ``changes`` applied (``None`` = keep)."""
         clean = {k: v for k, v in changes.items() if v is not None}
@@ -204,6 +281,8 @@ class Config:
             raise ConfigValidationError("flap_threshold must be >= 1")
         if not (0.01 <= self.master_tick <= 5.0):
             raise ConfigValidationError("master_tick must be within [0.01, 5.0]")
+        self._validate_tls()
+
         if self.parser == "httptools":
             # Fail at config time (exit 2) rather than per connection: the parser
             # is built in connection_made, where an ImportError would turn into

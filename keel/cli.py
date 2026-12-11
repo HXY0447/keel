@@ -106,6 +106,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--no-lifespan", dest="lifespan", action="store_false", default=None)
     run_p.add_argument("--no-access-log", dest="access_log", action="store_false", default=None)
+    tls = run_p.add_argument_group("TLS")
+    tls.add_argument(
+        "--tls-certfile", dest="tls_certfile", default=None, help="server certificate (PEM)"
+    )
+    tls.add_argument(
+        "--tls-keyfile", dest="tls_keyfile", default=None, help="private key (PEM)"
+    )
+    tls.add_argument(
+        "--tls-client-ca",
+        dest="tls_client_ca",
+        default=None,
+        help="CA bundle used to verify client certificates",
+    )
+    tls.add_argument(
+        "--tls-client-auth",
+        dest="tls_client_auth",
+        choices=("none", "optional", "required"),
+        default=None,
+        help="require a client certificate (mutual TLS)",
+    )
+    tls.add_argument(
+        "--tls-min-version",
+        dest="tls_min_version",
+        choices=("TLSv1.2", "TLSv1.3"),
+        default=None,
+    )
     run_p.add_argument(
         "--access-log-file",
         dest="access_log_file",
