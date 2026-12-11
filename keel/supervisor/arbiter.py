@@ -67,6 +67,8 @@ _KILL_GRACE = 5.0
 _TERM_GRACE = 2.0
 #: How long a worker gets to acknowledge a HOT-W update before it is reported.
 _CONFIG_ACK_TIMEOUT = 2.0
+#: SIGWINCH arrives in bursts while a window is dragged; log it, but not per event.
+_WINCH_LOG_INTERVAL = 5.0
 
 
 class Arbiter:
@@ -111,6 +113,7 @@ class Arbiter:
         self._restart_total = 0
         self._tick_overruns = 0
         self._last_mass_warning = -1e9
+        self._last_winch_log = -1e9
 
         # ---- observability ---------------------------------------------
         self.metrics = MetricHub()
@@ -391,9 +394,21 @@ class Arbiter:
                 self._broadcast_reopen()
                 self._dump_state()
             elif sig == getattr(signal, "SIGWINCH", None):
-                # The conventional "restart workers gracefully" signal: no
-                # config change, just a rolling replacement at the same version.
-                self._request_reload("SIGWINCH", force_rollout=True)
+                # SIGWINCH is what a terminal sends when its window changes size.
+                # It used to trigger a rolling replacement, which meant that
+                # resizing the terminal a server was started in replaced every
+                # worker - surprising, and pure capacity loss for no reason. A
+                # deliberate "restart the workers" is a rollout request, not a
+                # window event; the signal is only recorded now.
+                # Throttled: dragging a window edge can produce bursts of these.
+                if now - self._last_winch_log >= _WINCH_LOG_INTERVAL:
+                    self._last_winch_log = now
+                    log.info(
+                        "SIGWINCH ignored (terminal resize); "
+                        "send SIGHUP to reload the configuration"
+                    )
+                else:
+                    log.debug("SIGWINCH ignored (throttled)")
             elif sig in (
                 getattr(signal, "SIGTTIN", None),
                 getattr(signal, "SIGTTOU", None),
@@ -940,7 +955,13 @@ class Arbiter:
     # reload (M4)
     # ==================================================================
     def _request_reload(self, reason: str, *, force_rollout: bool = False) -> None:
-        """Entry point for SIGHUP, a watched file change, or SIGWINCH."""
+        """Entry point for SIGHUP and for a watched file change.
+
+        ``force_rollout`` replaces the workers even when nothing changed. No
+        signal drives it: SIGWINCH used to, and a terminal resize must not cost
+        a rollout. It stays as the primitive an admin action (or a test) can use
+        to recycle workers on purpose.
+        """
         if self._stopping:
             return
         now = self._clock()

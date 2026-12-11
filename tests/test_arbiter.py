@@ -557,7 +557,7 @@ class SignalTests(unittest.TestCase):
         finally:
             arb._cleanup()
 
-    def test_sighup_is_ignored_for_now(self):
+    def test_sighup_does_not_stop_the_master(self):
         import signal
 
         if not hasattr(signal, "SIGHUP"):  # pragma: no cover - Windows
@@ -567,6 +567,42 @@ class SignalTests(unittest.TestCase):
             arb._hub.queue.append(int(signal.SIGHUP))
             arb._drain_signals(clock.t)
             self.assertFalse(arb._stopping)
+        finally:
+            arb._cleanup()
+
+    def test_sigwinch_is_recorded_but_does_not_replace_workers(self):
+        """A terminal resize must not cost a rolling replacement.
+
+        SIGWINCH does not exist on Windows, so the constant is injected: the
+        handler looks it up with ``getattr`` at dispatch time, which is exactly
+        the behaviour under test.
+        """
+        import signal
+        from unittest import mock
+
+        arb, spawner, clock = make_arbiter(make_config(workers=1))
+        arb._fill_capacity()
+        spawned = spawner.spawn_count
+        try:
+            with mock.patch.object(signal, "SIGWINCH", 28, create=True):
+                with self.assertLogs("keel.supervisor.arbiter", level="INFO") as captured:
+                    arb._hub.queue.append(28)
+                    arb._drain_signals(clock.t)
+                    arb._drain_signals(clock.t)  # a drag sends many of these
+
+            self.assertIsNone(arb._rollout, "SIGWINCH must not start a rollout")
+            self.assertEqual(spawner.spawn_count, spawned, "no worker was replaced")
+            self.assertFalse(arb._stopping)
+            self.assertEqual(arb._reloads_ok, 0)
+            self.assertEqual(arb._reload_failures, {})
+
+            messages = "\n".join(captured.output)
+            self.assertIn("SIGWINCH ignored", messages)
+            self.assertEqual(
+                messages.count("SIGWINCH ignored (terminal resize)"),
+                1,
+                "the log line is throttled, not repeated per event",
+            )
         finally:
             arb._cleanup()
 
