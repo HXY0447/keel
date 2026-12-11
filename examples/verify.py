@@ -18,6 +18,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,15 @@ _MULTIPART_BODY = (
 _MULTIPART_TYPE = f"multipart/form-data; boundary={_MULTIPART_BOUNDARY}"
 
 _CHUNKS = "".join(f"chunk-{index}\n" for index in range(8)).encode()
+
+
+def _tls_client():
+    """Trust the throwaway test CA, verify the hostname, allow one hop of SNI."""
+    context = ssl.create_default_context(cafile=str(ROOT / "tests/certs/ca.crt"))
+    # http.client connects to 127.0.0.1, but the certificate is issued to
+    # localhost: tell the client which name to verify.
+    context.set_alpn_protocols(["http/1.1"])
+    return context
 
 
 def _chunked(payload: bytes) -> bytes:
@@ -72,6 +82,8 @@ class Case:
     parser: str | None
     ready: str
     checks: list[Check]
+    #: Client context for an HTTPS case; None means plaintext.
+    tls: "ssl.SSLContext | None" = None
 
 
 CASES: list[Case] = [
@@ -200,6 +212,29 @@ CASES: list[Case] = [
         ],
     ),
     Case(
+        name="https",
+        app=None,
+        config="examples/https.toml",
+        workers=2,
+        parser=None,
+        ready="/api/items/1",
+        tls=_tls_client(),
+        checks=[
+            Check("/api/items/7", json_subset={"item_id": 7}, note="ASGI over TLS"),
+            Check(
+                "/api/headers",
+                json_subset={"root_path": "/api", "path": "/headers"},
+                note="scope is intact under TLS",
+            ),
+            Check(
+                "/legacy/json?x=1",
+                json_subset={"framework": "flask", "query": {"x": "1"}},
+                note="WSGI over TLS",
+            ),
+            Check("/", status=404, note="router 404 over TLS"),
+        ],
+    ),
+    Case(
         name="mixed",
         app=None,
         config="examples/frameworks.toml",
@@ -239,8 +274,15 @@ CASES: list[Case] = [
 # ---------------------------------------------------------------------------
 # http client
 # ---------------------------------------------------------------------------
-def request(port: int, check: Check, timeout: float = 10.0) -> tuple[int, bytes, bytes]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+def request(
+    port: int, check: Check, timeout: float = 10.0, context=None
+) -> tuple[int, bytes, bytes]:
+    if context is not None:
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1", port, timeout=timeout, context=context
+        )
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.putrequest(check.method, check.path, skip_host=False, skip_accept_encoding=True)
         for name, value in check.headers.items():
@@ -297,6 +339,13 @@ class Server:
         args += ["--port", str(port), "--workers", str(case.workers)]
         if case.parser:
             args += ["--parser", case.parser]
+        if case.tls is not None:
+            args += [
+                "--tls-certfile",
+                "tests/certs/server.crt",
+                "--tls-keyfile",
+                "tests/certs/server.key",
+            ]
         args += ["--metrics-bind", "127.0.0.1:0", "--log-level", "info"]
         self._log_text = ""
         self._log = open(self.log_path, "wb")
@@ -323,7 +372,8 @@ class Server:
                 return False
             try:
                 status, _headers, _body = request(
-                    self.port, Check(self.case.ready), timeout=1.0
+                    self.port, Check(self.case.ready), timeout=1.0,
+                    context=self.case.tls,
                 )
             except OSError:
                 time.sleep(0.05)
@@ -385,7 +435,7 @@ def run_case(case: Case, keep_log: bool, log_dir: Path) -> list[str]:
         for check in case.checks:
             label = f"{check.method} {check.path}"
             try:
-                status, _headers, body = request(port, check)
+                status, _headers, body = request(port, check, context=case.tls)
             except OSError as exc:
                 failures.append(f"{label}: {type(exc).__name__}: {exc}")
                 continue

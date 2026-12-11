@@ -12,6 +12,7 @@ exercise one part of the WSGI/ASGI contract that a framework actually leans on.
 | `fastapi_app.py` | FastAPI | ASGI | lifespan state, pydantic bodies, path params, `StreamingResponse`, `HTTPException` |
 | `mixed.toml` | — | WSGI + ASGI | two apps in one worker (`/` WSGI, `/api` ASGI) |
 | `frameworks.toml` | Flask + FastAPI | WSGI + ASGI | two *frameworks* in one worker, one per mount |
+| `https.toml` | Flask + FastAPI | WSGI + ASGI | the same two frameworks **over TLS**, with the test certificates |
 
 ## Run one
 
@@ -52,8 +53,9 @@ thing" from "the server never came up".
 
 The cases also spread across the configuration matrix on purpose: Flask runs on
 2 workers with the default parser, Django on **one** worker (still supervised)
-with `--parser h11`, FastAPI on 3 workers, and the mixed case mounts both
-frameworks with the router.
+with `--parser h11`, FastAPI on 3 workers, the mixed case mounts both frameworks
+with the router, and the `https` case repeats the mixed setup over TLS so the
+handshake path (and the certificate hot-reload path) is exercised end to end.
 
 ## What these examples found
 
